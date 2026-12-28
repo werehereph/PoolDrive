@@ -477,7 +477,7 @@ class MainActivity : ComponentActivity() {
 
         val row = LinearLayout(this)
         row.addView(pill("Files", Color.WHITE, BLUE, BLUE) { show(Screen.FILES) }, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(uploadButton(), LinearLayout.LayoutParams(0, -2, 2f).apply { leftMargin = dp(12) })
+        row.addView(uploadButton(), LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
         footer.put(row, 0)
     }
 
@@ -549,7 +549,11 @@ class MainActivity : ComponentActivity() {
             item.put(label(right, 13f, GREY), 2)
             quota?.limit?.let { item.put(bar(quota.used, it, BLUE, TRACK), 4) }
             if (quota == null) item.setOnClickListener {
-                if (!busy) { if (pool.provider == "google") connect(pool.email, false) else askKoofr() }
+                if (!busy) { when (pool.provider) {
+                    "google" -> connect(pool.email, false)
+                    "koofr" -> askKoofr()
+                    else -> OAuth.start(this, pool.provider)
+                } }
             }
             item.setOnLongClickListener { if (!busy) confirmRemove(pool); true }
             box.put(item, 10)
@@ -569,6 +573,8 @@ class MainActivity : ComponentActivity() {
         }
         option("Google Drive", "15 GB free, shared with Gmail and Photos") { pickGoogle(false) }
         option("Koofr", "10 GB free. Sign in with an app password") { askKoofr() }
+        option("OneDrive", "5 GB free") { OAuth.start(this, "onedrive") }
+        option("Dropbox", "2 GB free") { OAuth.start(this, "dropbox") }
         option("MEGA", "Coming later", null)
         option("Box", "Coming later", null)
         option("pCloud", "Coming later", null)
@@ -816,6 +822,7 @@ class MainActivity : ComponentActivity() {
 
     private fun confirmRemove(pool: Pool): Unit = confirm("Remove ${pool.email} from PoolDrive? Its files stay in ${pool.title}.", "Remove") {
         job("Removing…") {
+            OAuth.remove(this, pool)
             Store.change(this) { config ->
                 if (pool.provider == "google") {
                     config.put("google", JSONArray(Store.strings(config.getJSONArray("google")) - pool.email))

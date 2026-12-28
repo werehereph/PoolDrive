@@ -13,7 +13,7 @@ object Downloads {
         val (url, auth) = Cloud.download(c, pool, file)
         val name = freeName(file.name, taken)
         val request = DownloadManager.Request(Uri.parse(url))
-            .addRequestHeader("Authorization", auth)
+            .apply { if (auth.isNotEmpty()) addRequestHeader("Authorization", auth) }
             .setTitle(name)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "PoolDrive/$name")

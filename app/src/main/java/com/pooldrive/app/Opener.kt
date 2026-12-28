@@ -34,7 +34,7 @@ object Opener {
                 val connection = URL(url).openConnection() as HttpURLConnection
                 connection.connectTimeout = 30_000
                 connection.readTimeout = 120_000
-                connection.setRequestProperty("Authorization", auth)
+                if (auth.isNotEmpty()) connection.setRequestProperty("Authorization", auth)
                 if (connection.responseCode !in 200..299) throw IOException("Could not open: error ${connection.responseCode}")
                 connection.inputStream.use { input ->
                     part.outputStream().use { out ->

@@ -35,7 +35,7 @@ class PlayerActivity : Activity() {
         }
         video.setVideoURI(
             Uri.parse(intent.getStringExtra("url")),
-            mapOf("Authorization" to intent.getStringExtra("auth").orEmpty())
+            intent.getStringExtra("auth").orEmpty().let { if (it.isEmpty()) emptyMap() else mapOf("Authorization" to it) }
         )
     }
 
