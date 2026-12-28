@@ -1,0 +1,7 @@
+<resources>
+    <!-- Applies Inter to every text, including dialogs, whatever font the phone uses. -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">@font/inter_regular</item>
+        <item name="android:colorAccent">@color/brand</item>
+    </style>
+</resources>

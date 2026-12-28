@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -30,6 +29,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.auth.api.identity.Identity
@@ -61,6 +61,10 @@ class MainActivity : ComponentActivity() {
     private var seenFinished = 0
     private var bannerShown = false
     private var menuOpen = false
+    private var selecting = false
+    private val selected = mutableSetOf<String>()
+    private var scroll: ScrollView? = null
+    private var scrollScreen = ""
     private val expanded = mutableSetOf<String>()
     private val quotas = mutableMapOf<Pool, Quota>()
     private val files = mutableListOf<Pair<Pool, DriveFile>>()
@@ -83,6 +87,10 @@ class MainActivity : ComponentActivity() {
         upload(uris)
     }
 
+    private val mediaPicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        upload(uris)
+    }
+
     private val gallery = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
@@ -93,6 +101,64 @@ class MainActivity : ComponentActivity() {
     }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        message = if (granted) "Permission granted. Tap download again." else "Storage permission is needed to save files."
+        render()
+    }
+
+    private fun download(list: List<Pair<Pool, DriveFile>>) {
+        if (list.isEmpty()) return
+        // Android 9 and older need permission to write to Downloads.
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) return storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        selecting = false
+        selected.clear()
+        job("Starting downloads…") {
+            val taken = mutableSetOf<String>()
+            val problems = mutableListOf<String>()
+            for ((pool, file) in list) {
+                try {
+                    Downloads.start(this, pool, file, taken)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    problems += "${file.name}: ${e.message}"
+                }
+            }
+            val started = "${list.size - problems.size} download(s) started. Saving to Downloads/PoolDrive."
+            message = (listOf(started) + problems).joinToString("\n")
+        }
+    }
+
+    private fun share(list: List<Pair<Pool, DriveFile>>) {
+        if (list.isEmpty()) return
+        val what = if (list.size == 1) list[0].second.name else "these ${list.size} files"
+        confirm("Anyone with the link can open and download $what, with no account. Continue?", "Share") {
+            selecting = false
+            selected.clear()
+            job("Creating links…") {
+                val links = mutableListOf<String>()
+                val problems = mutableListOf<String>()
+                for ((pool, file) in list) {
+                    try {
+                        links += "${file.name}\n${Cloud.share(this, pool, file)}"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        problems += "${file.name}: ${e.message}"
+                    }
+                }
+                if (links.isNotEmpty()) {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, links.joinToString("\n\n"))
+                    startActivity(Intent.createChooser(send, "Send link"))
+                }
+                message = problems.joinToString("\n")
+            }
+        }
+    }
 
     /** Hands the files to the background service, so the app stays usable. */
     private fun upload(uris: List<Uri>) {
@@ -119,26 +185,29 @@ class MainActivity : ComponentActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Choose from")
-            .setItems(arrayOf("Gallery (photos and videos)", "Other files")) { _, which ->
-                if (which == 0) openGallery() else picker.launch(arrayOf("*/*"))
+            .setItems(arrayOf("Photos (Gallery)", "Videos (Gallery)", "Photos and videos together", "Other files")) { _, which ->
+                when (which) {
+                    0 -> openGallery(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+                    1 -> openGallery(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video/*")
+                    2 -> mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                    else -> picker.launch(arrayOf("*/*"))
+                }
             }
             .show()
     }
 
-    private fun openGallery() {
+    private fun openGallery(source: Uri, type: String) {
         val intent = Intent(Intent.ACTION_PICK)
-            .setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
-            .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            .setDataAndType(source, type)
             .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         try {
             gallery.launch(intent)
         } catch (e: ActivityNotFoundException) {
-            picker.launch(arrayOf("image/*", "video/*"))
+            picker.launch(arrayOf(type))
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        setTheme(android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(savedInstanceState)
         window.statusBarColor = BACKGROUND
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
@@ -182,6 +251,7 @@ class MainActivity : ComponentActivity() {
     private fun goBack() {
         if (busy) return
         when {
+            selecting -> { selecting = false; selected.clear(); render() }
             screen == Screen.FILES && folder.isNotEmpty() -> { folder = ""; show(Screen.FILES) }
             screen != Screen.HOME -> show(Screen.HOME)
             else -> finish()
@@ -190,6 +260,8 @@ class MainActivity : ComponentActivity() {
 
     private fun show(next: Screen) {
         screen = next
+        selecting = false
+        selected.clear()
         if (next == Screen.HOME) folder = ""
         message = ""
         render()
@@ -209,7 +281,7 @@ class MainActivity : ComponentActivity() {
         text = value
         textSize = sp
         setTextColor(color)
-        if (bold) typeface = Typeface.DEFAULT_BOLD
+        typeface = resources.getFont(if (bold) R.font.inter_semibold else R.font.inter_regular)
     }
 
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -281,9 +353,15 @@ class MainActivity : ComponentActivity() {
         body.put(label(message, 14f, GREY))
 
         val root = column().apply { setBackgroundColor(BACKGROUND) }
-        root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        val here = "$screen/$folder"
+        val y = if (here == scrollScreen) scroll?.scrollY ?: 0 else 0
+        val view = ScrollView(this).apply { addView(body) }
+        scroll = view
+        scrollScreen = here
+        root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(footer)
         setContentView(root)
+        view.post { view.scrollTo(0, y) }
     }
 
     private fun home(body: LinearLayout, footer: LinearLayout) {
@@ -327,17 +405,20 @@ class MainActivity : ComponentActivity() {
         titles.addView(label("PoolDrive", 20f, NAVY, true))
         titles.addView(label(login ?: "Not signed in", 12f, GREY))
         row.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
-        row.addView(label(if (menuOpen) "Menu ▲" else "Menu ▼", 14f, BLUE, true).apply {
-            gravity = Gravity.CENTER
-            minHeight = dp(44)
-            minWidth = dp(72)
+        row.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_menu)
+            contentDescription = "Menu"
+            background = shape(Color.WHITE, 8, BORDER)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             setOnClickListener { menuOpen = !menuOpen; render() }
-        })
+        }, LinearLayout.LayoutParams(dp(44), dp(44)))
         body.put(row, 8)
 
         if (!menuOpen) return
         val menu = card()
-        menu.put(pill("Refresh", Color.WHITE, INK, BORDER) { menuOpen = false; job("Refreshing…") { refresh() } }, 0)
+        menu.put(pill("Files", Color.WHITE, INK, BORDER) { menuOpen = false; show(Screen.FILES) }, 0)
+        menu.put(pill("Add account", Color.WHITE, INK, BORDER) { menuOpen = false; show(Screen.ADD) }, 8)
+        menu.put(pill("Refresh", Color.WHITE, INK, BORDER) { menuOpen = false; job("Refreshing…") { refresh() } }, 8)
         if (login == null) {
             menu.put(pill("Sign in to sync", BLUE, Color.WHITE) { menuOpen = false; pickGoogle(true) }, 8)
             menu.put(label("Lets another phone restore your accounts.", 12f, GREY), 6)
@@ -407,7 +488,7 @@ class MainActivity : ComponentActivity() {
     private fun filesScreen(body: LinearLayout, footer: LinearLayout) {
         body.put(label(folder.ifEmpty { "All files" }, 26f, bold = true))
         val folders = Store.folders(this)
-        if (folder.isEmpty()) {
+        if (folder.isEmpty() && !selecting) {
             body.put(pill("+ New folder", BACKGROUND, BLUE, BLUE) { newFolder() })
             for (name in folders) {
                 val row = card(PALE_BLUE)
@@ -424,13 +505,58 @@ class MainActivity : ComponentActivity() {
         }
         if (shown.isEmpty()) body.put(label("No files here yet.", 14f, GREY))
         for ((pool, file) in shown) {
-            val row = card()
-            row.put(label(file.name, 15f, bold = true), 0)
+            val key = pool.key(file)
+            val picked = key in selected
+            val row = if (picked) card(PALE_BLUE, 10, BLUE) else card()
+            val mark = if (!selecting) "" else if (picked) "☑  " else "☐  "
+            row.put(label(mark + file.name, 15f, bold = true), 0)
             row.put(label("${bytes(file.size)} · ${pool.email}", 14f, GREY), 4)
-            row.setOnClickListener { if (!busy) fileMenu(pool, file) }
+            row.setOnClickListener {
+                if (!busy) { if (selecting) toggle(key) else fileMenu(pool, file) }
+            }
+            row.setOnLongClickListener {
+                if (!busy) { selecting = true; toggle(key) }
+                true
+            }
             body.put(row)
         }
-        footer.put(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, 0)
+
+        fun buttons(left: View, right: View, top: Int) {
+            val line = LinearLayout(this)
+            line.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
+            line.addView(right, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
+            footer.put(line, top)
+        }
+        if (selecting) {
+            // Only what is on screen counts, in case a refresh removed or moved a file.
+            val chosen = shown.filter { (pool, file) -> pool.key(file) in selected }
+            val all = shown.isNotEmpty() && chosen.size == shown.size
+            buttons(
+                pill(if (all) "Select none" else "Select all", Color.WHITE, BLUE, BLUE) {
+                    if (all) selected.clear() else shown.forEach { (pool, file) -> selected.add(pool.key(file)) }
+                    render()
+                },
+                pill("Cancel", Color.WHITE, INK, BORDER) { goBack() }, 0
+            )
+            footer.put(pill("Share links (${chosen.size})", Color.WHITE, BLUE, BLUE) { share(chosen) }, 8)
+            footer.put(pill("Download (${chosen.size})", BLUE, Color.WHITE) { download(chosen) }, 8)
+        } else {
+            // At the top level "all" includes the files inside folders too.
+            val everything = if (folder.isEmpty()) files.toList() else shown
+            if (everything.isNotEmpty()) buttons(
+                pill("Select", Color.WHITE, BLUE, BLUE) { selecting = true; render() },
+                pill("Download all (${everything.size})", Color.WHITE, BLUE, BLUE) {
+                    val total = bytes(everything.sumOf { it.second.size })
+                    confirm("Download ${everything.size} file(s), $total?", "Download") { download(everything) }
+                }, 0
+            )
+            footer.put(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, 8)
+        }
+    }
+
+    private fun toggle(key: String) {
+        if (!selected.remove(key)) selected.add(key)
+        render()
     }
 
     // ---- dialogs ----
@@ -508,11 +634,17 @@ class MainActivity : ComponentActivity() {
     private fun fileMenu(pool: Pool, file: DriveFile) {
         AlertDialog.Builder(this)
             .setTitle(file.name)
-            .setItems(arrayOf("Open", "Rename", "Move to folder", "Delete")) { _, which ->
+            .setItems(arrayOf("Open", "Download", "Share public link", "Stop sharing", "Rename", "Move to folder", "Delete")) { _, which ->
                 when (which) {
                     0 -> if (file.link.isNotEmpty()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(file.link)))
-                    1 -> ask("Rename file", file.name) { renameFile(pool, file, it) }
-                    2 -> moveFile(pool, file)
+                    1 -> download(listOf(pool to file))
+                    2 -> share(listOf(pool to file))
+                    3 -> job("Stopping sharing…") {
+                        Cloud.unshare(this, pool, file)
+                        message = "${file.name}: public link turned off."
+                    }
+                    4 -> ask("Rename file", file.name) { renameFile(pool, file, it) }
+                    5 -> moveFile(pool, file)
                     else -> confirm("Delete ${file.name}?", "Delete") {
                         job("Deleting…") {
                             Cloud.delete(this, pool, file)

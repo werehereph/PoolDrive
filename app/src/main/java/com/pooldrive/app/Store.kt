@@ -135,6 +135,33 @@ object Store {
 
 /** The same actions for every provider. */
 object Cloud {
+    /** Makes the file public and returns the address to send to people. */
+    suspend fun share(c: Context, p: Pool, file: DriveFile): String {
+        if (p.provider == "google") {
+            val token = silentToken(c, p.email)
+            withContext(Dispatchers.IO) { Drive.share(token, file.id) }
+            return file.link.ifEmpty { "https://drive.google.com/file/d/${file.id}/view" }
+        }
+        val pass = Store.koofrPassword(c, p.email)
+        return withContext(Dispatchers.IO) { Koofr.share(p.email, pass, file.id) }
+    }
+
+    suspend fun unshare(c: Context, p: Pool, file: DriveFile) {
+        if (p.provider == "google") {
+            val token = silentToken(c, p.email)
+            withContext(Dispatchers.IO) { Drive.unshare(token, file.id) }
+        } else {
+            val pass = Store.koofrPassword(c, p.email)
+            withContext(Dispatchers.IO) { Koofr.unshare(p.email, pass, file.id) }
+        }
+    }
+
+    /** The address of a file's contents and the Authorization header it needs. */
+    suspend fun download(c: Context, p: Pool, file: DriveFile): Pair<String, String> = withContext(Dispatchers.IO) {
+        if (p.provider == "google") Drive.downloadUrl(file.id) to "Bearer ${silentToken(c, p.email)}"
+        else Store.koofrPassword(c, p.email).let { Koofr.downloadUrl(p.email, it, file.name) to Koofr.auth(p.email, it) }
+    }
+
     suspend fun quota(c: Context, p: Pool): Quota {
         if (p.provider == "google") {
             val t = silentToken(c, p.email)

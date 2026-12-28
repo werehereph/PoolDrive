@@ -96,6 +96,43 @@ object Koofr {
 
     private fun path(name: String) = "%2F" + URLEncoder.encode(name, "UTF-8").replace("+", "%20")
 
+    fun auth(email: String, password: String) =
+        "Basic " + Base64.encodeToString("$email:$password".toByteArray(), Base64.NO_WRAP)
+
+    fun downloadUrl(email: String, password: String, name: String): String {
+        val id = primaryMount(email, password).getString("id")
+        return "$BASE/content/api/v2/mounts/$id/files/get?path=${path(name)}"
+    }
+
+    private fun links(email: String, password: String, id: String, name: String): List<JSONObject> {
+        val list = open("$BASE/api/v2/mounts/$id/links", email, password).json().getJSONArray("links")
+        return (0 until list.length()).map { list.getJSONObject(it) }.filter { it.optString("path") == "/$name" }
+    }
+
+    /** Returns a public link to the file, reusing one if it exists. */
+    fun share(email: String, password: String, name: String): String {
+        val id = primaryMount(email, password).getString("id")
+        val link = links(email, password, id, name).firstOrNull() ?: run {
+            val c = open("$BASE/api/v2/mounts/$id/links", email, password).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            c.outputStream.use { it.write(JSONObject().put("path", "/$name").toString().toByteArray()) }
+            c.json()
+        }
+        return link.optString("shortUrl").ifEmpty { link.getString("url") }
+    }
+
+    fun unshare(email: String, password: String, name: String) {
+        val id = primaryMount(email, password).getString("id")
+        for (link in links(email, password, id, name)) {
+            open("$BASE/api/v2/mounts/$id/links/${link.getString("id")}", email, password)
+                .apply { requestMethod = "DELETE" }
+                .check()
+        }
+    }
+
     fun rename(email: String, password: String, old: String, new: String) {
         val id = primaryMount(email, password).getString("id")
         val c = open("$BASE/api/v2/mounts/$id/files/rename?path=${path(old)}", email, password).apply {

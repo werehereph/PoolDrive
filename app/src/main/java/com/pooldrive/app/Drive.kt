@@ -108,6 +108,24 @@ object Drive {
         c.check()
     }
 
+    fun downloadUrl(id: String) = "$API/files/$id?alt=media"
+
+    /** Lets anyone holding the link view and download the file, with no account. */
+    fun share(token: String, id: String) {
+        val c = open("$API/files/$id/permissions", token, "POST").apply {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        }
+        c.outputStream.use { it.write(JSONObject().put("role", "reader").put("type", "anyone").toString().toByteArray()) }
+        c.check()
+    }
+
+    fun unshare(token: String, id: String) {
+        val c = open("$API/files/$id/permissions/anyoneWithLink", token, "DELETE")
+        // 404 means it was not shared.
+        if (c.responseCode != 404) c.check()
+    }
+
     fun rename(token: String, id: String, name: String) =
         patch("$API/files/$id", token, JSONObject().put("name", name).toString())
 
