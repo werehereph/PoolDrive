@@ -4,6 +4,7 @@ import android.accounts.Account
 import android.accounts.AccountManager
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -11,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
@@ -88,9 +90,45 @@ class MainActivity : ComponentActivity() {
     }
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) {
-            selected = uris
-            show(Screen.UPLOAD)
+        chosen(uris)
+    }
+
+    private val gallery = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            // Several items arrive in clipData, a single one in data.
+            val clip = data.clipData
+            val uris = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri }
+                else listOfNotNull(data.data)
+            chosen(uris)
+        }
+    }
+
+    private fun chosen(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        selected = uris
+        show(Screen.UPLOAD)
+    }
+
+    private fun chooseSource() {
+        if (pools().isEmpty()) return show(Screen.ADD)
+        AlertDialog.Builder(this)
+            .setTitle("Choose from")
+            .setItems(arrayOf("Gallery (photos and videos)", "Other files")) { _, which ->
+                if (which == 0) openGallery() else picker.launch(arrayOf("*/*"))
+            }
+            .show()
+    }
+
+    private fun openGallery() {
+        val intent = Intent(Intent.ACTION_PICK)
+            .setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        try {
+            gallery.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            picker.launch(arrayOf("image/*", "video/*"))
         }
     }
 
@@ -233,9 +271,7 @@ class MainActivity : ComponentActivity() {
 
         val row = LinearLayout(this)
         row.addView(pill("Files", PALE_BLUE, BLUE) { show(Screen.FILES) }, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(pill("Upload", BLUE, Color.WHITE) {
-            if (pools().isEmpty()) show(Screen.ADD) else picker.launch(arrayOf("*/*"))
-        }, LinearLayout.LayoutParams(0, -2, 2f).apply { leftMargin = dp(12) })
+        row.addView(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, LinearLayout.LayoutParams(0, -2, 2f).apply { leftMargin = dp(12) })
         footer.put(row, 0)
     }
 
@@ -287,9 +323,7 @@ class MainActivity : ComponentActivity() {
             }
             body.put(row)
         }
-        footer.put(pill("Upload", BLUE, Color.WHITE) {
-            if (pools().isEmpty()) show(Screen.ADD) else picker.launch(arrayOf("*/*"))
-        }, 0)
+        footer.put(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, 0)
     }
 
     private fun confirmRemove(pool: Pool) {
