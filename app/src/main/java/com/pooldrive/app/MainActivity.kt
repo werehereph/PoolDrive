@@ -265,6 +265,34 @@ class MainActivity : ComponentActivity() {
         seenFinished = UploadState.finished
         render()
         job("Loading…") { refresh() }
+        // Skip when Android rebuilds the screen, so the same share isn't asked about twice.
+        if (savedInstanceState == null) receiveShare(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveShare(intent)
+    }
+
+    /** Uploads what another app, such as the gallery, sent with its Share button. */
+    @Suppress("DEPRECATION")
+    private fun receiveShare(intent: Intent) {
+        val sent: List<Uri?> = when (intent.action) {
+            Intent.ACTION_SEND -> listOf(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+            Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+            else -> return
+        }
+        // Only content addresses: a file path could point at this app's own private data.
+        val uris = sent.filterNotNull().filter { it.scheme == "content" }
+        if (pools().isEmpty()) {
+            show(Screen.ADD)
+            Toast.makeText(this, "Add a storage account first, then share again.", Toast.LENGTH_LONG).show()
+        } else if (uris.isEmpty()) {
+            Toast.makeText(this, "Only files can be uploaded.", Toast.LENGTH_LONG).show()
+        } else {
+            folder = ""
+            upload(uris)
+        }
     }
 
     override fun onStart() {
