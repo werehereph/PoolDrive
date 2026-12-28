@@ -82,7 +82,14 @@ object Store {
             koofr.sorted().map { Pool("koofr", it) }
     }
 
-    fun folders(c: Context) = strings(config(c).getJSONArray("folders")).sorted()
+    /** Folders are stored as paths such as "Trips/2026". Parents are always included. */
+    fun folders(c: Context): List<String> = strings(config(c).getJSONArray("folders"))
+        .flatMap { it.split('/').runningReduce { path, part -> "$path/$part" } }
+        .distinct().sorted()
+
+    fun parent(path: String) = path.substringBeforeLast('/', "")
+
+    fun within(path: String, folder: String) = path == folder || path.startsWith("$folder/")
 
     fun folderOf(c: Context, key: String): String = config(c).getJSONObject("where").optString(key)
 

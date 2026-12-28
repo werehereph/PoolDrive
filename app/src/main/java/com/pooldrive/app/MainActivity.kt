@@ -31,6 +31,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
@@ -102,7 +103,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val notificationPermission: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { chooseSource() }
 
     private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         message = if (granted) "Permission granted. Tap download again." else "Storage permission is needed to save files."
@@ -219,18 +221,27 @@ class MainActivity : ComponentActivity() {
         startForegroundService(intent)
     }
 
+    private fun uploadButton() = pill("Upload", BLUE, Color.WHITE) { chooseSource() }.apply {
+        setOnLongClickListener { if (!busy) chooseOther(); true }
+    }
+
     private fun chooseSource() {
         if (pools().isEmpty()) return show(Screen.ADD)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            // Ask first; tap Upload again afterwards. Uploading works even if the answer is no.
+            // Ask first, then open the picker. Uploading works even if the answer is no.
             val prefs = getSharedPreferences("ui", MODE_PRIVATE)
             if (!prefs.getBoolean("asked", false)) {
                 prefs.edit().putBoolean("asked", true).apply()
                 return notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+        mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    }
+
+    private fun chooseOther() {
+        if (pools().isEmpty()) return show(Screen.ADD)
         AlertDialog.Builder(this)
             .setTitle("Choose from")
             .setItems(arrayOf("Photos (Gallery)", "Videos (Gallery)", "Photos and videos together", "Other files")) { _, which ->
@@ -290,8 +301,11 @@ class MainActivity : ComponentActivity() {
         } else if (uris.isEmpty()) {
             Toast.makeText(this, "Only files can be uploaded.", Toast.LENGTH_LONG).show()
         } else {
-            folder = ""
-            upload(uris)
+            pickFolder("") {
+                folder = it
+                show(Screen.FILES)
+                upload(uris)
+            }
         }
     }
 
@@ -328,7 +342,7 @@ class MainActivity : ComponentActivity() {
         if (busy) return
         when {
             selecting -> { selecting = false; selected.clear(); render() }
-            screen == Screen.FILES && folder.isNotEmpty() -> { folder = ""; show(Screen.FILES) }
+            screen == Screen.FILES && folder.isNotEmpty() -> { folder = Store.parent(folder); show(Screen.FILES) }
             screen != Screen.HOME -> show(Screen.HOME)
             else -> finish()
         }
@@ -463,7 +477,7 @@ class MainActivity : ComponentActivity() {
 
         val row = LinearLayout(this)
         row.addView(pill("Files", Color.WHITE, BLUE, BLUE) { show(Screen.FILES) }, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, LinearLayout.LayoutParams(0, -2, 2f).apply { leftMargin = dp(12) })
+        row.addView(uploadButton(), LinearLayout.LayoutParams(0, -2, 2f).apply { leftMargin = dp(12) })
         footer.put(row, 0)
     }
 
@@ -562,13 +576,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun filesScreen(body: LinearLayout, footer: LinearLayout) {
-        body.put(label(folder.ifEmpty { "All files" }, 26f, bold = true))
+        body.put(label(pathTitle(folder), 26f, bold = true))
         val folders = Store.folders(this)
-        if (folder.isEmpty() && !selecting) {
+        if (!selecting) {
             body.put(pill("+ New folder", BACKGROUND, BLUE, BLUE) { newFolder() })
-            for (name in folders) {
+            for (name in folders.filter { Store.parent(it) == folder }) {
                 val row = card(PALE_BLUE)
-                row.put(label(name, 16f, BLUE, true), 0)
+                row.put(label(name.substringAfterLast('/'), 16f, BLUE, true), 0)
                 row.put(label("Folder · hold to rename or delete", 12f, GREY), 2)
                 row.setOnClickListener { if (!busy) { folder = name; show(Screen.FILES) } }
                 row.setOnLongClickListener { if (!busy) folderMenu(name); true }
@@ -580,7 +594,7 @@ class MainActivity : ComponentActivity() {
             if (folder.isEmpty()) where !in folders else where == folder
         }
         if (shown.isEmpty()) body.put(label("No files here yet.", 14f, GREY))
-        if (shown.isNotEmpty() && !selecting) body.put(label("Hold a file to select several.", 12f, GREY))
+        if (shown.isNotEmpty() && !selecting) body.put(label("Hold a file to select several. Hold Upload for other files.", 12f, GREY))
         for ((pool, file) in shown) {
             val key = pool.key(file)
             val picked = key in selected
@@ -618,7 +632,7 @@ class MainActivity : ComponentActivity() {
             footer.put(pill("Share links (${chosen.size})", Color.WHITE, BLUE, BLUE) { share(chosen) }, 8)
             footer.put(pill("Download (${chosen.size})", BLUE, Color.WHITE) { download(chosen) }, 8)
         } else {
-            footer.put(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, 0)
+            footer.put(uploadButton(), 0)
         }
     }
 
@@ -650,21 +664,62 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    private fun newFolder(): Unit = ask("New folder", "") { name ->
-        job("Creating folder…") {
-            check(name !in Store.folders(this)) { "That folder already exists." }
-            Store.change(this) { it.getJSONArray("folders").put(name) }
-        }
+    private fun pathTitle(path: String) = if (path.isEmpty()) "All files" else path.replace("/", " / ")
+
+    private fun join(parent: String, name: String): String {
+        val clean = name.replace('/', '-')
+        return if (parent.isEmpty()) clean else "$parent/$clean"
+    }
+
+    private suspend fun createFolder(path: String) {
+        check(path !in Store.folders(this)) { "That folder already exists." }
+        Store.change(this) { it.getJSONArray("folders").put(path) }
+    }
+
+    private fun newFolder() {
+        val parent = folder
+        ask("New folder", "") { name -> job("Creating folder…") { createFolder(join(parent, name)) } }
+    }
+
+    /** Lets a shared file go into any folder, moving down and back up the tree. */
+    private fun pickFolder(at: String, done: (String) -> Unit) {
+        val children = Store.folders(this).filter { Store.parent(it) == at }
+        val up = if (at.isEmpty()) emptyList() else listOf("⬅  Back")
+        val rows = up + children.map { "📁  " + it.substringAfterLast('/') }
+        AlertDialog.Builder(this)
+            .setTitle("Upload to: ${pathTitle(at)}")
+            .setItems(rows.toTypedArray()) { _, i ->
+                pickFolder(if (i < up.size) Store.parent(at) else children[i - up.size], done)
+            }
+            .setPositiveButton("Upload here") { _, _ -> done(at) }
+            .setNeutralButton("New folder") { _, _ ->
+                ask("New folder", "") { name ->
+                    lifecycleScope.launch {
+                        val path = join(at, name)
+                        try {
+                            createFolder(path)
+                            pickFolder(path, done)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Toast.makeText(this@MainActivity, e.message ?: "Could not create the folder.", Toast.LENGTH_LONG).show()
+                            pickFolder(at, done)
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun folderMenu(name: String) {
         AlertDialog.Builder(this)
-            .setTitle(name)
+            .setTitle(pathTitle(name))
             .setItems(arrayOf("Rename", "Delete folder, keep files", "Delete folder and its files")) { _, which ->
                 when (which) {
-                    0 -> ask("Rename folder", name) { renameFolder(name, it) }
-                    1 -> confirm("Delete the folder $name? Its files move to All files.", "Delete") { deleteFolder(name, false) }
-                    else -> confirm("Delete $name and every file in it?", "Delete") { deleteFolder(name, true) }
+                    0 -> ask("Rename folder", name.substringAfterLast('/')) { renameFolder(name, join(Store.parent(name), it)) }
+                    1 -> confirm("Delete the folder $name? Its files and subfolders' files move up one level.", "Delete") { deleteFolder(name, false) }
+                    else -> confirm("Delete $name, its subfolders and every file in them?", "Delete") { deleteFolder(name, true) }
                 }
             }
             .show()
@@ -673,10 +728,11 @@ class MainActivity : ComponentActivity() {
     private fun renameFolder(old: String, new: String): Unit = job("Renaming…") {
         check(new !in Store.folders(this)) { "That folder already exists." }
         Store.change(this) { config ->
-            val names = Store.strings(config.getJSONArray("folders")).map { if (it == old) new else it }
+            fun moved(path: String) = if (Store.within(path, old)) new + path.removePrefix(old) else path
+            val names = Store.strings(config.getJSONArray("folders")).map { moved(it) }
             config.put("folders", JSONArray(names))
             val where = config.getJSONObject("where")
-            where.keys().asSequence().toList().forEach { if (where.getString(it) == old) where.put(it, new) }
+            where.keys().asSequence().toList().forEach { where.put(it, moved(where.getString(it))) }
         }
     }
 
@@ -684,7 +740,7 @@ class MainActivity : ComponentActivity() {
         if (withFiles) {
             // Refresh first so files added from another phone are included.
             refresh()
-            val inside = files.filter { (pool, file) -> Store.folderOf(this, pool.key(file)) == name }
+            val inside = files.filter { (pool, file) -> Store.within(Store.folderOf(this, pool.key(file)), name) }
             check(pools().all { it in quotas }) { "Reconnect all accounts before deleting a folder's files." }
             for ((pool, file) in inside) {
                 Cloud.delete(this, pool, file)
@@ -692,9 +748,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         Store.change(this) { config ->
-            config.put("folders", JSONArray(Store.strings(config.getJSONArray("folders")) - name))
+            val parent = Store.parent(name)
+            val kept = Store.strings(config.getJSONArray("folders")).filterNot { Store.within(it, name) }
+            config.put("folders", JSONArray(if (parent.isEmpty()) kept else (kept + parent).distinct()))
             val where = config.getJSONObject("where")
-            where.keys().asSequence().toList().forEach { if (where.getString(it) == name) where.remove(it) }
+            where.keys().asSequence().toList().forEach {
+                if (Store.within(where.getString(it), name)) {
+                    if (parent.isEmpty()) where.remove(it) else where.put(it, parent)
+                }
+            }
         }
         if (withFiles) refresh()
     }
@@ -741,7 +803,7 @@ class MainActivity : ComponentActivity() {
         val names = listOf("") + Store.folders(this)
         AlertDialog.Builder(this)
             .setTitle("Move to")
-            .setItems(names.map { it.ifEmpty { "All files" } }.toTypedArray()) { _, i ->
+            .setItems(names.map { pathTitle(it) }.toTypedArray()) { _, i ->
                 job("Moving…") {
                     Store.change(this) {
                         val where = it.getJSONObject("where")
