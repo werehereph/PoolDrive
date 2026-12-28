@@ -886,6 +886,9 @@ class MainActivity : ComponentActivity() {
             .setTitle("Can't connect $email")
             .setMessage("Add this Google account to this phone (or sign in to it again), then tap Try again.\n\n${shortMessage(reason)}")
             .setPositiveButton("Add account") { _, _ ->
+                (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("Gmail", email))
+                Toast.makeText(this, "Email copied. Long-press to paste.", Toast.LENGTH_LONG).show()
                 startActivity(Intent(android.provider.Settings.ACTION_ADD_ACCOUNT)
                     .putExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES, arrayOf("com.google")))
             }
