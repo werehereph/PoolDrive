@@ -1,5 +1,6 @@
 package com.pooldrive.app
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStream
@@ -11,7 +12,7 @@ data class Quota(val limit: Long?, val used: Long) {
     val free: Long get() = limit?.let { (it - used).coerceAtLeast(0) } ?: Long.MAX_VALUE
 }
 
-data class DriveFile(val name: String, val size: Long, val link: String)
+data class DriveFile(val id: String, val name: String, val size: Long, val link: String)
 
 /** Minimal Drive v3 REST calls. All functions block, so call them off the main thread. */
 object Drive {
@@ -50,21 +51,21 @@ object Drive {
         val out = mutableListOf<DriveFile>()
         var page = ""
         do {
-            val url = "$API/files?q=trashed%3Dfalse&pageSize=200&orderBy=createdTime%20desc" +
-                "&fields=nextPageToken,files(name,size,webViewLink)" +
+            val url = "$API/files?q=trashed%3Dfalse%20and%20mimeType!%3D%27application%2Fvnd.google-apps.folder%27&pageSize=200&orderBy=createdTime%20desc" +
+                "&fields=nextPageToken,files(id,name,size,webViewLink)" +
                 if (page.isEmpty()) "" else "&pageToken=$page"
             val res = open(url, token).json()
             val list = res.getJSONArray("files")
             for (i in 0 until list.length()) {
                 val f = list.getJSONObject(i)
-                out += DriveFile(f.getString("name"), f.optString("size", "0").toLong(), f.optString("webViewLink"))
+                out += DriveFile(f.getString("id"), f.getString("name"), f.optString("size", "0").toLong(), f.optString("webViewLink"))
             }
             page = res.optString("nextPageToken")
         } while (page.isNotEmpty())
         return out
     }
 
-    fun upload(token: String, name: String, mime: String, size: Long, input: InputStream, onProgress: (Int) -> Unit) {
+    fun upload(token: String, name: String, mime: String, size: Long, input: InputStream, onProgress: (Int) -> Unit): String {
         val start = open(UPLOAD, token, "POST").apply {
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -93,6 +94,62 @@ object Drive {
                 if (percent != last) { last = percent; onProgress(percent) }
             }
         }
+        return put.json().getString("id")
+    }
+
+    // HttpURLConnection has no PATCH, so Google's method-override header is used.
+    private fun patch(url: String, token: String, body: String) {
+        val c = open(url, token, "POST").apply {
+            doOutput = true
+            setRequestProperty("X-HTTP-Method-Override", "PATCH")
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        }
+        c.outputStream.use { it.write(body.toByteArray()) }
+        c.check()
+    }
+
+    fun rename(token: String, id: String, name: String) =
+        patch("$API/files/$id", token, JSONObject().put("name", name).toString())
+
+    /** Moves the file to Drive's trash, so it can still be recovered. */
+    fun trash(token: String, id: String) =
+        patch("$API/files/$id", token, JSONObject().put("trashed", true).toString())
+
+    // ---- the synced settings file, kept in the app's hidden Drive folder ----
+
+    private fun configId(token: String): String? {
+        val list = open("$API/files?spaces=appDataFolder&q=name%3D%27pooldrive.json%27&orderBy=createdTime&fields=files(id)", token)
+            .json().getJSONArray("files")
+        return if (list.length() == 0) null else list.getJSONObject(0).getString("id")
+    }
+
+    fun readConfig(token: String): String? {
+        val id = configId(token) ?: return null
+        val c = open("$API/files/$id?alt=media", token)
+        c.check()
+        return c.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    fun writeConfig(token: String, text: String) {
+        val data = text.toByteArray()
+        val id = configId(token)
+        if (id != null) {
+            patch("https://www.googleapis.com/upload/drive/v3/files/$id?uploadType=media", token, text)
+            return
+        }
+        val start = open(UPLOAD, token, "POST").apply {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        }
+        val meta = JSONObject().put("name", "pooldrive.json").put("parents", JSONArray().put("appDataFolder"))
+        start.outputStream.use { it.write(meta.toString().toByteArray()) }
+        start.check()
+        val session = start.getHeaderField("Location") ?: throw IOException("No upload address returned")
+        val put = open(session, token, "PUT").apply {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+        put.outputStream.use { it.write(data) }
         put.check()
     }
 }

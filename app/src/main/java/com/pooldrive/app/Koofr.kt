@@ -53,12 +53,12 @@ object Koofr {
         val out = mutableListOf<DriveFile>()
         for (i in 0 until list.length()) {
             val f = list.getJSONObject(i)
-            if (f.optString("type") == "file") out += DriveFile(f.getString("name"), f.optLong("size"), "$BASE/")
+            if (f.optString("type") == "file") out += DriveFile(f.getString("name"), f.getString("name"), f.optLong("size"), "$BASE/")
         }
         return out
     }
 
-    fun upload(email: String, password: String, name: String, size: Long, input: InputStream, onProgress: (Int) -> Unit) {
+    fun upload(email: String, password: String, name: String, size: Long, input: InputStream, onProgress: (Int) -> Unit): String {
         val id = primaryMount(email, password).getString("id")
         val encoded = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
         val boundary = "pooldrive${System.currentTimeMillis()}"
@@ -90,6 +90,27 @@ object Koofr {
             }
             out.write(tail)
         }
-        post.check()
+        // Koofr may have added a number to the name, so report the one it used.
+        return post.json().optString("name", name)
+    }
+
+    private fun path(name: String) = "%2F" + URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+
+    fun rename(email: String, password: String, old: String, new: String) {
+        val id = primaryMount(email, password).getString("id")
+        val c = open("$BASE/api/v2/mounts/$id/files/rename?path=${path(old)}", email, password).apply {
+            requestMethod = "PUT"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        }
+        c.outputStream.use { it.write(JSONObject().put("name", new).toString().toByteArray()) }
+        c.check()
+    }
+
+    fun delete(email: String, password: String, name: String) {
+        val id = primaryMount(email, password).getString("id")
+        open("$BASE/api/v2/mounts/$id/files/remove?path=${path(name)}", email, password)
+            .apply { requestMethod = "DELETE" }
+            .check()
     }
 }

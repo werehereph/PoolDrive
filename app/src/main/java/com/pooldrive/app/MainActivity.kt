@@ -1,19 +1,21 @@
 package com.pooldrive.app
 
-import android.accounts.Account
+import android.Manifest
 import android.accounts.AccountManager
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -29,18 +31,14 @@ import androidx.activity.result.ActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
-import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.ApiException
-import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.*
-import java.io.File
-import java.io.InputStream
+import org.json.JSONArray
 import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val SCOPE = "https://www.googleapis.com/auth/drive.file"
 private val BLUE = Color.parseColor("#0B57D0")
 private val PALE_BLUE = Color.parseColor("#DBE7FB")
 private val BACKGROUND = Color.parseColor("#F3F6FB")
@@ -48,41 +46,28 @@ private val INK = Color.parseColor("#101828")
 private val GREY = Color.parseColor("#475467")
 private val TRACK = Color.parseColor("#E4E9F2")
 
-/** One connected storage account. provider is "google" or "koofr". */
-data class Pool(val provider: String, val email: String) {
-    val title: String get() = if (provider == "google") "Google Drive" else "Koofr"
-}
-
-private enum class Screen { HOME, ADD, UPLOAD, FILES }
+private enum class Screen { HOME, ADD, FILES }
 
 class MainActivity : ComponentActivity() {
     private var screen = Screen.HOME
+    private var folder = ""
     private var busy = false
     private var message = ""
-    private var selected: List<Uri> = emptyList()
+    private var signingIn = false
+    private var refreshNeeded = false
+    private var seenFinished = 0
+    private var bannerShown = false
     private val quotas = mutableMapOf<Pool, Quota>()
     private val files = mutableListOf<Pair<Pool, DriveFile>>()
-    private var statusView: TextView? = null
-    private var progressBar: ProgressBar? = null
+    private var bannerText: TextView? = null
+    private var bannerBar: ProgressBar? = null
     private var consent: CompletableDeferred<ActivityResult>? = null
 
-    private val prefs by lazy { getSharedPreferences("accounts", MODE_PRIVATE) }
-    private val koofrPasswords by lazy { getSharedPreferences("koofr", MODE_PRIVATE) }
-    private var googleNames: Set<String>
-        get() = prefs.getStringSet("names", emptySet())!!.toSet()
-        set(value) { prefs.edit().putStringSet("names", value).apply() }
-
-    private fun pools(): List<Pool> =
-        googleNames.sorted().map { Pool("google", it) } + koofrPasswords.all.keys.sorted().map { Pool("koofr", it) }
+    private fun pools() = Store.pools(this)
 
     private val chooser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val name = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
-        if (result.resultCode == Activity.RESULT_OK && name != null) job("Connecting $name…") {
-            token(name, interactive = true)
-            googleNames = googleNames + name
-            screen = Screen.HOME
-            refresh()
-        }
+        if (result.resultCode == Activity.RESULT_OK && name != null) connect(name, signingIn)
     }
 
     private val consentScreen = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
@@ -90,7 +75,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        chosen(uris)
+        upload(uris)
     }
 
     private val gallery = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -98,20 +83,35 @@ class MainActivity : ComponentActivity() {
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             // Several items arrive in clipData, a single one in data.
             val clip = data.clipData
-            val uris = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri }
-                else listOfNotNull(data.data)
-            chosen(uris)
+            upload(if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri } else listOfNotNull(data.data))
         }
     }
 
-    private fun chosen(uris: List<Uri>) {
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    /** Hands the files to the background service, so the app stays usable. */
+    private fun upload(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        selected = uris
-        show(Screen.UPLOAD)
+        val clip = ClipData.newRawUri("files", uris[0])
+        uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
+        val intent = Intent(this, UploadService::class.java).putExtra("folder", folder)
+        intent.clipData = clip
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startForegroundService(intent)
     }
 
     private fun chooseSource() {
         if (pools().isEmpty()) return show(Screen.ADD)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            // Ask first; tap Upload again afterwards. Uploading works even if the answer is no.
+            val prefs = getSharedPreferences("ui", MODE_PRIVATE)
+            if (!prefs.getBoolean("asked", false)) {
+                prefs.edit().putBoolean("asked", true).apply()
+                return notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
         AlertDialog.Builder(this)
             .setTitle("Choose from")
             .setItems(arrayOf("Gallery (photos and videos)", "Other files")) { _, which ->
@@ -138,17 +138,54 @@ class MainActivity : ComponentActivity() {
         window.statusBarColor = BACKGROUND
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (busy) return
-                if (screen == Screen.HOME) finish() else show(Screen.HOME)
-            }
+            override fun handleOnBackPressed() = goBack()
         })
+        seenFinished = UploadState.finished
         render()
         job("Loading…") { refresh() }
     }
 
+    override fun onStart() {
+        super.onStart()
+        UploadState.listener = { uploadsChanged() }
+        uploadsChanged()
+    }
+
+    override fun onStop() {
+        UploadState.listener = null
+        super.onStop()
+    }
+
+    private fun uploadsChanged() {
+        if (UploadState.finished != seenFinished) {
+            seenFinished = UploadState.finished
+            refreshNeeded = true
+        }
+        if (refreshNeeded && !busy) {
+            job("Refreshing…") { refresh() }
+        } else if (bannerShown != (UploadState.active || UploadState.errors.isNotEmpty())) {
+            render()
+        } else {
+            bannerText?.text = bannerLabel()
+            bannerBar?.progress = UploadState.percent * 10
+        }
+    }
+
+    private fun bannerLabel() =
+        if (UploadState.active) "${UploadState.text} · ${UploadState.percent}%" else UploadState.errors.trim()
+
+    private fun goBack() {
+        if (busy) return
+        when {
+            screen == Screen.FILES && folder.isNotEmpty() -> { folder = ""; show(Screen.FILES) }
+            screen != Screen.HOME -> show(Screen.HOME)
+            else -> finish()
+        }
+    }
+
     private fun show(next: Screen) {
         screen = next
+        if (next == Screen.HOME) folder = ""
         message = ""
         render()
     }
@@ -207,25 +244,36 @@ class MainActivity : ComponentActivity() {
     // ---- screens ----
 
     private fun render() {
-        statusView = null
-        progressBar = null
+        bannerText = null
+        bannerBar = null
+        bannerShown = UploadState.active || UploadState.errors.isNotEmpty()
         val body = column().apply { setPadding(dp(20), dp(20), dp(20), dp(12)) }
         val footer = column().apply { setPadding(dp(20), dp(8), dp(20), dp(20)) }
 
         if (screen != Screen.HOME) {
             val back = label("← Back", 16f, BLUE, true).apply {
                 minHeight = dp(44)
-                setOnClickListener { if (!busy) show(Screen.HOME) }
+                setOnClickListener { goBack() }
             }
             body.put(back, 0)
+        }
+        if (bannerShown) {
+            val banner = card()
+            bannerText = label(bannerLabel(), 14f, INK).also { banner.put(it, 0) }
+            if (UploadState.active) {
+                bannerBar = bar(UploadState.percent.toLong(), 100, BLUE, TRACK).also { banner.put(it, 6) }
+            } else {
+                banner.setOnClickListener { UploadState.errors = ""; render() }
+                banner.put(label("Tap to dismiss", 12f, GREY), 4)
+            }
+            body.put(banner, 8)
         }
         when (screen) {
             Screen.HOME -> home(body, footer)
             Screen.ADD -> add(body)
-            Screen.UPLOAD -> uploadScreen(body, footer)
             Screen.FILES -> filesScreen(body, footer)
         }
-        statusView = label(message, 14f, GREY).also { body.put(it) }
+        body.put(label(message, 14f, GREY))
 
         val root = column().apply { setBackgroundColor(BACKGROUND) }
         root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -234,7 +282,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun home(body: LinearLayout, footer: LinearLayout) {
-        body.put(label("PoolDrive", 26f, bold = true), 0)
+        body.put(label("PoolDrive", 26f, bold = true), 8)
 
         val limited = quotas.values.filter { it.limit != null }
         val total = limited.sumOf { it.limit!! }
@@ -254,7 +302,7 @@ class MainActivity : ComponentActivity() {
         for (pool in pools) {
             val quota = quotas[pool]
             val right = when {
-                quota == null -> "Unavailable"
+                quota == null -> "Tap to reconnect"
                 quota.limit == null -> "No limit"
                 else -> "${bytes(quota.free)} free"
             }
@@ -262,11 +310,23 @@ class MainActivity : ComponentActivity() {
             row.put(label(pool.email, 15f, bold = true), 0)
             row.put(label("${pool.title} · $right", 14f, GREY), 2)
             quota?.limit?.let { row.put(bar(quota.used, it, BLUE, TRACK), 4) }
+            if (quota == null) row.setOnClickListener {
+                if (!busy) { if (pool.provider == "google") connect(pool.email, false) else askKoofr() }
+            }
             row.setOnLongClickListener { if (!busy) confirmRemove(pool); true }
             body.put(row)
         }
         if (pools.isNotEmpty()) body.put(label("Hold an account to remove it.", 12f, GREY), 6)
         body.put(pill("+ Add account", BACKGROUND, BLUE, BLUE) { show(Screen.ADD) }, 16)
+
+        val login = Store.login(this)
+        if (login == null) {
+            body.put(pill("Sign in to sync", BACKGROUND, BLUE, BLUE) { pickGoogle(true) }, 8)
+            body.put(label("Saves your accounts so another phone can restore them.", 12f, GREY), 6)
+        } else {
+            body.put(label("Synced with $login", 12f, GREY), 10)
+            body.put(pill("Sign out", BACKGROUND, GREY) { confirmSignOut() }, 4)
+        }
         body.put(pill("Refresh", BACKGROUND, GREY) { job("Refreshing…") { refresh() } }, 4)
 
         val row = LinearLayout(this)
@@ -284,9 +344,7 @@ class MainActivity : ComponentActivity() {
             if (onClick != null) c.setOnClickListener { if (!busy) onClick() }
             body.put(c, 14)
         }
-        option("Google Drive", "15 GB free, shared with Gmail and Photos") {
-            chooser.launch(AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"), null, null, null, null))
-        }
+        option("Google Drive", "15 GB free, shared with Gmail and Photos") { pickGoogle(false) }
         option("Koofr", "10 GB free. Sign in with an app password") { askKoofr() }
         option("MEGA", "Coming later", null)
         option("Box", "Coming later", null)
@@ -294,48 +352,188 @@ class MainActivity : ComponentActivity() {
         option("Dropbox", "Coming later", null)
     }
 
-    private fun uploadScreen(body: LinearLayout, footer: LinearLayout) {
-        body.put(label("Upload", 26f, bold = true))
-        val info = card()
-        info.put(label("${selected.size} file(s) selected", 15f, bold = true), 0)
-        progressBar = bar(0, 1, BLUE, TRACK).also { info.put(it, 8) }
-        body.put(info, 14)
-
-        val sheet = card(Color.WHITE, 24)
-        sheet.put(label("Upload to", 18f, bold = true), 0)
-        sheet.put(pill("Automatic (most free space)", PALE_BLUE, INK) { upload(null) })
-        for (pool in pools()) {
-            val free = quotas[pool]?.let { if (it.limit == null) "no limit" else "${bytes(it.free)} free" } ?: "unavailable"
-            sheet.put(pill("${pool.email} · $free", Color.WHITE, INK) { upload(pool) }, 4)
-        }
-        footer.put(sheet, 0)
-    }
-
     private fun filesScreen(body: LinearLayout, footer: LinearLayout) {
-        body.put(label("All files", 26f, bold = true))
-        if (files.isEmpty()) body.put(label("No files yet.", 14f, GREY))
-        for ((pool, file) in files) {
+        body.put(label(folder.ifEmpty { "All files" }, 26f, bold = true))
+        val folders = Store.folders(this)
+        if (folder.isEmpty()) {
+            body.put(pill("+ New folder", BACKGROUND, BLUE, BLUE) { newFolder() })
+            for (name in folders) {
+                val row = card(PALE_BLUE)
+                row.put(label(name, 16f, BLUE, true), 0)
+                row.put(label("Folder · hold to rename or delete", 12f, GREY), 2)
+                row.setOnClickListener { if (!busy) { folder = name; show(Screen.FILES) } }
+                row.setOnLongClickListener { if (!busy) folderMenu(name); true }
+                body.put(row)
+            }
+        }
+        val shown = files.filter { (pool, file) ->
+            val where = Store.folderOf(this, pool.key(file))
+            if (folder.isEmpty()) where !in folders else where == folder
+        }
+        if (shown.isEmpty()) body.put(label("No files here yet.", 14f, GREY))
+        for ((pool, file) in shown) {
             val row = card()
             row.put(label(file.name, 15f, bold = true), 0)
             row.put(label("${bytes(file.size)} · ${pool.email}", 14f, GREY), 4)
-            row.setOnClickListener {
-                if (file.link.isNotEmpty()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(file.link)))
-            }
+            row.setOnClickListener { if (!busy) fileMenu(pool, file) }
             body.put(row)
         }
         footer.put(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, 0)
     }
 
-    private fun confirmRemove(pool: Pool) {
+    // ---- dialogs ----
+
+    private fun ask(title: String, start: String, done: (String) -> Unit) {
+        val input = EditText(this).apply { setText(start); setSingleLine() }
         AlertDialog.Builder(this)
-            .setMessage("Remove ${pool.email} from this app? Its files stay in ${pool.title}.")
-            .setPositiveButton("Remove") { _, _ ->
-                if (pool.provider == "google") googleNames = googleNames - pool.email
-                else koofrPasswords.edit().remove(pool.email).apply()
-                job("Removing…") { refresh() }
+            .setTitle(title)
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isNotEmpty() && value != start) done(value)
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun confirm(text: String, yes: String, done: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setMessage(text)
+            .setPositiveButton(yes) { _, _ -> done() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun newFolder(): Unit = ask("New folder", "") { name ->
+        job("Creating folder…") {
+            check(name !in Store.folders(this)) { "That folder already exists." }
+            Store.change(this) { it.getJSONArray("folders").put(name) }
+        }
+    }
+
+    private fun folderMenu(name: String) {
+        AlertDialog.Builder(this)
+            .setTitle(name)
+            .setItems(arrayOf("Rename", "Delete folder, keep files", "Delete folder and its files")) { _, which ->
+                when (which) {
+                    0 -> ask("Rename folder", name) { renameFolder(name, it) }
+                    1 -> confirm("Delete the folder $name? Its files move to All files.", "Delete") { deleteFolder(name, false) }
+                    else -> confirm("Delete $name and every file in it?", "Delete") { deleteFolder(name, true) }
+                }
+            }
+            .show()
+    }
+
+    private fun renameFolder(old: String, new: String): Unit = job("Renaming…") {
+        check(new !in Store.folders(this)) { "That folder already exists." }
+        Store.change(this) { config ->
+            val names = Store.strings(config.getJSONArray("folders")).map { if (it == old) new else it }
+            config.put("folders", JSONArray(names))
+            val where = config.getJSONObject("where")
+            where.keys().asSequence().toList().forEach { if (where.getString(it) == old) where.put(it, new) }
+        }
+    }
+
+    private fun deleteFolder(name: String, withFiles: Boolean): Unit = job("Deleting…") {
+        if (withFiles) {
+            // Refresh first so files added from another phone are included.
+            refresh()
+            val inside = files.filter { (pool, file) -> Store.folderOf(this, pool.key(file)) == name }
+            check(pools().all { it in quotas }) { "Reconnect all accounts before deleting a folder's files." }
+            for ((pool, file) in inside) {
+                Cloud.delete(this, pool, file)
+                files.remove(pool to file)
+            }
+        }
+        Store.change(this) { config ->
+            config.put("folders", JSONArray(Store.strings(config.getJSONArray("folders")) - name))
+            val where = config.getJSONObject("where")
+            where.keys().asSequence().toList().forEach { if (where.getString(it) == name) where.remove(it) }
+        }
+        if (withFiles) refresh()
+    }
+
+    private fun fileMenu(pool: Pool, file: DriveFile) {
+        AlertDialog.Builder(this)
+            .setTitle(file.name)
+            .setItems(arrayOf("Open", "Rename", "Move to folder", "Delete")) { _, which ->
+                when (which) {
+                    0 -> if (file.link.isNotEmpty()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(file.link)))
+                    1 -> ask("Rename file", file.name) { renameFile(pool, file, it) }
+                    2 -> moveFile(pool, file)
+                    else -> confirm("Delete ${file.name}?", "Delete") {
+                        job("Deleting…") {
+                            Cloud.delete(this, pool, file)
+                            Store.change(this) { it.getJSONObject("where").remove(pool.key(file)) }
+                            refresh()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun renameFile(pool: Pool, file: DriveFile, name: String): Unit = job("Renaming…") {
+        val id = Cloud.rename(this, pool, file, name)
+        val old = pool.key(file)
+        val inFolder = Store.folderOf(this, old)
+        if (id != file.id && inFolder.isNotEmpty()) Store.change(this) {
+            val where = it.getJSONObject("where")
+            where.remove(old)
+            where.put("${pool.provider}|${pool.email}|$id", inFolder)
+        }
+        refresh()
+    }
+
+    private fun moveFile(pool: Pool, file: DriveFile) {
+        val names = listOf("") + Store.folders(this)
+        AlertDialog.Builder(this)
+            .setTitle("Move to")
+            .setItems(names.map { it.ifEmpty { "All files" } }.toTypedArray()) { _, i ->
+                job("Moving…") {
+                    Store.change(this) {
+                        val where = it.getJSONObject("where")
+                        if (names[i].isEmpty()) where.remove(pool.key(file)) else where.put(pool.key(file), names[i])
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun confirmRemove(pool: Pool): Unit = confirm("Remove ${pool.email} from PoolDrive? Its files stay in ${pool.title}.", "Remove") {
+        job("Removing…") {
+            Store.change(this) { config ->
+                if (pool.provider == "google") {
+                    config.put("google", JSONArray(Store.strings(config.getJSONArray("google")) - pool.email))
+                } else {
+                    config.getJSONObject("koofr").remove(pool.email)
+                }
+            }
+            refresh()
+        }
+    }
+
+    private fun confirmSignOut(): Unit = confirm(
+        "Sign out? This phone forgets the account list. The saved copy and your files stay.", "Sign out"
+    ) {
+        Store.signOut(this)
+        job("Signing out…") { refresh() }
+    }
+
+    private fun pickGoogle(forSync: Boolean) {
+        signingIn = forSync
+        chooser.launch(AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"), null, null, null, null))
+    }
+
+    private fun connect(email: String, forSync: Boolean): Unit = job("Connecting $email…") {
+        consentFor(email, if (forSync || email == Store.login(this)) SYNC_SCOPES else FILE_SCOPES)
+        if (forSync) Store.signIn(this, email)
+        else Store.change(this) {
+            val names = Store.strings(it.getJSONArray("google"))
+            if (email !in names) it.getJSONArray("google").put(email)
+        }
+        screen = Screen.HOME
+        refresh()
     }
 
     private fun askKoofr() {
@@ -361,7 +559,7 @@ class MainActivity : ComponentActivity() {
                 val pass = password.text.toString().trim()
                 if (user.isNotEmpty() && pass.isNotEmpty()) job("Connecting $user…") {
                     withContext(Dispatchers.IO) { Koofr.quota(user, pass) }
-                    koofrPasswords.edit().putString(user, pass).apply()
+                    Store.change(this@MainActivity) { it.getJSONObject("koofr").put(user, pass) }
                     screen = Screen.HOME
                     refresh()
                 }
@@ -390,65 +588,51 @@ class MainActivity : ComponentActivity() {
                 busy = false
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 render()
+                // An upload may have finished while this task was running.
+                if (refreshNeeded) uploadsChanged()
             }
         }
     }
 
-    /** Gets a Google access token, showing the consent screen only if interactive. */
-    private suspend fun token(name: String, interactive: Boolean = false): String {
+    /** Shows Google's consent screen if this account has not allowed these scopes yet. */
+    private suspend fun consentFor(email: String, scopes: List<String>) {
         val client = Identity.getAuthorizationClient(this)
-        val request = AuthorizationRequest.builder()
-            .setRequestedScopes(listOf(Scope(SCOPE)))
-            .setAccount(Account(name, "com.google"))
-            .build()
         try {
             var result = suspendCancellableCoroutine { cont ->
-                client.authorize(request)
+                client.authorize(authRequest(email, scopes))
                     .addOnSuccessListener { cont.resume(it) }
                     .addOnFailureListener { cont.resumeWithException(it) }
             }
             if (result.hasResolution()) {
-                check(interactive) { "$name needs sign-in again. Add it again from Add account." }
                 val waiting = CompletableDeferred<ActivityResult>()
                 consent = waiting
                 consentScreen.launch(IntentSenderRequest.Builder(result.pendingIntent!!.intentSender).build())
-                val answer = waiting.await()
                 // Read the result even when "cancelled", because it carries Google's error code.
-                val data = answer.data ?: error("Google sign-in closed without an answer. $SETUP_HINT")
+                val data = waiting.await().data ?: error("Google sign-in closed without an answer. $SETUP_HINT")
                 result = client.getAuthorizationResultFromIntent(data)
             }
-            return result.accessToken ?: error("Google returned no access token. $SETUP_HINT")
+            if (result.accessToken == null) error("Google returned no access token. $SETUP_HINT")
         } catch (e: ApiException) {
             error("Google sign-in failed (code ${e.statusCode}: ${e.status.statusMessage}). $SETUP_HINT")
         }
     }
 
-    private suspend fun quotaOf(pool: Pool): Quota {
-        if (pool.provider == "google") {
-            val t = token(pool.email)
-            return withContext(Dispatchers.IO) { Drive.quota(t) }
-        }
-        val pass = koofrPasswords.getString(pool.email, "")!!
-        return withContext(Dispatchers.IO) { Koofr.quota(pool.email, pass) }
-    }
-
-    private suspend fun filesOf(pool: Pool): List<DriveFile> {
-        if (pool.provider == "google") {
-            val t = token(pool.email)
-            return withContext(Dispatchers.IO) { Drive.files(t) }
-        }
-        val pass = koofrPasswords.getString(pool.email, "")!!
-        return withContext(Dispatchers.IO) { Koofr.files(pool.email, pass) }
-    }
-
     private suspend fun refresh() {
+        refreshNeeded = false
+        val problems = mutableListOf<String>()
+        try {
+            Store.pull(this)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            problems += "Sync: ${e.message}"
+        }
         quotas.clear()
         files.clear()
-        val problems = mutableListOf<String>()
         for (pool in pools()) {
             try {
-                quotas[pool] = quotaOf(pool)
-                files.addAll(filesOf(pool).map { pool to it })
+                quotas[pool] = Cloud.quota(this, pool)
+                files.addAll(Cloud.files(this, pool).map { pool to it })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -456,82 +640,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         message = problems.joinToString("\n")
-    }
-
-    private suspend fun send(pool: Pool, name: String, mime: String, size: Long, open: () -> InputStream, onProgress: (Int) -> Unit) {
-        if (pool.provider == "google") {
-            val t = token(pool.email)
-            withContext(Dispatchers.IO) { open().use { Drive.upload(t, name, mime, size, it, onProgress) } }
-        } else {
-            val pass = koofrPasswords.getString(pool.email, "")!!
-            withContext(Dispatchers.IO) { open().use { Koofr.upload(pool.email, pass, name, size, it, onProgress) } }
-        }
-    }
-
-    private fun upload(target: Pool?) = job("Preparing…") {
-        val failed = mutableListOf<String>()
-        val uris = selected
-        for ((index, uri) in uris.withIndex()) {
-            var name = "file"
-            var temp: File? = null
-            try {
-                var size = -1L
-                contentResolver.query(uri, null, null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val s = c.getColumnIndex(OpenableColumns.SIZE)
-                        if (n >= 0) name = c.getString(n) ?: name
-                        if (s >= 0 && !c.isNull(s)) size = c.getLong(s)
-                    }
-                }
-                if (size < 0) {
-                    // Some providers hide the size, so copy the file first to measure it.
-                    val copy = File.createTempFile("upload", null, cacheDir)
-                    temp = copy
-                    withContext(Dispatchers.IO) {
-                        contentResolver.openInputStream(uri)!!.use { src -> copy.outputStream().use { src.copyTo(it) } }
-                    }
-                    size = copy.length()
-                }
-
-                // Re-read quotas so files uploaded a moment ago are counted.
-                var best: Pool? = null
-                var bestFree = -1L
-                for (pool in if (target != null) listOf(target) else pools()) {
-                    try {
-                        val free = quotaOf(pool).free
-                        if (free >= size && free > bestFree) { best = pool; bestFree = free }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (target != null) throw e
-                    }
-                }
-                val pool = best ?: error("No account has room for ${bytes(size)}.")
-
-                val text = "Uploading ${index + 1}/${uris.size}: $name to ${pool.email}"
-                statusView?.text = text
-                val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-                val copy = temp
-                send(pool, name, mime, size, { copy?.inputStream() ?: contentResolver.openInputStream(uri)!! }) { percent ->
-                    runOnUiThread {
-                        statusView?.text = "$text ($percent%)"
-                        progressBar?.progress = percent * 10
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                failed += "$name: ${e.message}"
-            } finally {
-                temp?.delete()
-            }
-        }
-        selected = emptyList()
-        screen = Screen.HOME
-        refresh()
-        val result = if (failed.isEmpty()) "Upload finished." else "Failed:\n" + failed.joinToString("\n")
-        message = listOf(result, message).filter { it.isNotEmpty() }.joinToString("\n")
     }
 
     companion object {
