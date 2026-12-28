@@ -21,6 +21,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -41,10 +42,12 @@ import kotlin.coroutines.resumeWithException
 
 private val BLUE = Color.parseColor("#0B57D0")
 private val PALE_BLUE = Color.parseColor("#DBE7FB")
-private val BACKGROUND = Color.parseColor("#F3F6FB")
+private val BACKGROUND = Color.parseColor("#F5F6F8")
 private val INK = Color.parseColor("#101828")
 private val GREY = Color.parseColor("#475467")
 private val TRACK = Color.parseColor("#E4E9F2")
+private val NAVY = Color.parseColor("#0A2A5E")
+private val BORDER = Color.parseColor("#DDE1E8")
 
 private enum class Screen { HOME, ADD, FILES }
 
@@ -57,6 +60,8 @@ class MainActivity : ComponentActivity() {
     private var refreshNeeded = false
     private var seenFinished = 0
     private var bannerShown = false
+    private var menuOpen = false
+    private val expanded = mutableSetOf<String>()
     private val quotas = mutableMapOf<Pool, Quota>()
     private val files = mutableListOf<Pair<Pool, DriveFile>>()
     private var bannerText: TextView? = null
@@ -197,7 +202,7 @@ class MainActivity : ComponentActivity() {
     private fun shape(color: Int, radius: Int, stroke: Int? = null) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radius).toFloat()
-        if (stroke != null) setStroke(dp(2), stroke)
+        if (stroke != null) setStroke(dp(1), stroke)
     }
 
     private fun label(value: String, sp: Float, color: Int = INK, bold: Boolean = false) = TextView(this).apply {
@@ -209,7 +214,7 @@ class MainActivity : ComponentActivity() {
 
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-    private fun card(color: Int = Color.WHITE, radius: Int = 16, stroke: Int? = null) = column().apply {
+    private fun card(color: Int = Color.WHITE, radius: Int = 10, stroke: Int? = BORDER) = column().apply {
         background = shape(color, radius, stroke)
         setPadding(dp(16), dp(16), dp(16), dp(16))
     }
@@ -218,7 +223,7 @@ class MainActivity : ComponentActivity() {
         label(value, 16f, textColor, true).apply {
             gravity = Gravity.CENTER
             minHeight = dp(52)
-            background = shape(fill, 28, stroke)
+            background = shape(fill, 8, stroke)
             alpha = if (busy) 0.5f else 1f
             setOnClickListener { if (!busy) onClick() }
         }
@@ -282,63 +287,110 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun home(body: LinearLayout, footer: LinearLayout) {
-        body.put(label("PoolDrive", 26f, bold = true), 8)
+        header(body)
 
         val limited = quotas.values.filter { it.limit != null }
         val total = limited.sumOf { it.limit!! }
         val free = limited.sumOf { it.free }
         val unlimited = quotas.size - limited.size
-        val summary = card(BLUE, 24).apply { setPadding(dp(24), dp(24), dp(24), dp(24)) }
-        summary.put(label("Free space across ${quotas.size} account(s)", 14f, Color.WHITE), 0)
-        summary.put(label(bytes(free), 44f, Color.WHITE, true), 4)
-        summary.put(bar(total - free, total, Color.WHITE, Color.parseColor("#5B8FE0")), 4)
+        val summary = card(NAVY, 10, null).apply { setPadding(dp(20), dp(20), dp(20), dp(20)) }
+        summary.put(section("STORAGE AVAILABLE", Color.parseColor("#B8C7E6")), 0)
+        summary.put(label(bytes(free), 38f, Color.WHITE, true), 6)
+        summary.put(bar(total - free, total, Color.WHITE, Color.parseColor("#3D5A8C")), 8)
         val extra = if (unlimited > 0) " · $unlimited with no limit" else ""
-        summary.put(label("${bytes(total - free)} used of ${bytes(total)}$extra", 14f, Color.WHITE), 4)
+        summary.put(label("${bytes(total - free)} used of ${bytes(total)}$extra", 13f, Color.parseColor("#B8C7E6")), 6)
         body.put(summary, 16)
 
-        body.put(label("Accounts", 17f, bold = true), 20)
+        body.put(section("STORAGE PROVIDERS", GREY), 24)
         val pools = pools()
-        if (pools.isEmpty()) body.put(label("No accounts yet.", 14f, GREY))
-        for (pool in pools) {
+        if (pools.isEmpty()) body.put(label("No accounts connected.", 14f, GREY), 8)
+        for ((provider, group) in pools.groupBy { it.provider }) providerCard(body, provider, group)
+        body.put(pill("+ Add account", Color.WHITE, BLUE, BORDER) { show(Screen.ADD) }, 12)
+
+        val row = LinearLayout(this)
+        row.addView(pill("Files", Color.WHITE, BLUE, BLUE) { show(Screen.FILES) }, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, LinearLayout.LayoutParams(0, -2, 2f).apply { leftMargin = dp(12) })
+        footer.put(row, 0)
+    }
+
+    private fun section(text: String, color: Int) = label(text, 12f, color, true).apply { letterSpacing = 0.08f }
+
+    /** Logo and name, with refresh and sign-in or sign-out behind the Menu button. */
+    private fun header(body: LinearLayout) {
+        val login = Store.login(this)
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_logo)
+            contentDescription = "PoolDrive logo"
+        }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        val titles = column()
+        titles.addView(label("PoolDrive", 20f, NAVY, true))
+        titles.addView(label(login ?: "Not signed in", 12f, GREY))
+        row.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
+        row.addView(label(if (menuOpen) "Menu ▲" else "Menu ▼", 14f, BLUE, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
+            minWidth = dp(72)
+            setOnClickListener { menuOpen = !menuOpen; render() }
+        })
+        body.put(row, 8)
+
+        if (!menuOpen) return
+        val menu = card()
+        menu.put(pill("Refresh", Color.WHITE, INK, BORDER) { menuOpen = false; job("Refreshing…") { refresh() } }, 0)
+        if (login == null) {
+            menu.put(pill("Sign in to sync", BLUE, Color.WHITE) { menuOpen = false; pickGoogle(true) }, 8)
+            menu.put(label("Lets another phone restore your accounts.", 12f, GREY), 6)
+        } else {
+            menu.put(pill("Sign out", Color.WHITE, INK, BORDER) { menuOpen = false; confirmSignOut() }, 8)
+        }
+        body.put(menu, 8)
+    }
+
+    /** One row per provider; tapping it shows that provider's accounts. */
+    private fun providerCard(body: LinearLayout, provider: String, group: List<Pool>) {
+        val open = provider in expanded
+        val box = card()
+        val head = column().apply { minimumHeight = dp(44) }
+        head.put(label(group.first().title + if (open) "  ▲" else "  ▼", 16f, INK, true), 0)
+        val free = group.mapNotNull { quotas[it] }.filter { it.limit != null }.sumOf { it.free }
+        val offline = group.count { it !in quotas }
+        var detail = "${group.size} account(s) · ${bytes(free)} free"
+        if (offline > 0) detail += " · $offline to reconnect"
+        head.put(label(detail, 13f, GREY), 2)
+        head.setOnClickListener {
+            if (!expanded.remove(provider)) expanded.add(provider)
+            render()
+        }
+        box.put(head, 0)
+
+        if (open) for (pool in group) {
             val quota = quotas[pool]
             val right = when {
                 quota == null -> "Tap to reconnect"
                 quota.limit == null -> "No limit"
-                else -> "${bytes(quota.free)} free"
+                else -> "${bytes(quota.free)} free of ${bytes(quota.limit)}"
             }
-            val row = card()
-            row.put(label(pool.email, 15f, bold = true), 0)
-            row.put(label("${pool.title} · $right", 14f, GREY), 2)
-            quota?.limit?.let { row.put(bar(quota.used, it, BLUE, TRACK), 4) }
-            if (quota == null) row.setOnClickListener {
+            box.addView(View(this).apply { setBackgroundColor(BORDER) },
+                LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(12) })
+            val item = column()
+            item.put(label(pool.email, 14f, INK, true), 0)
+            item.put(label(right, 13f, GREY), 2)
+            quota?.limit?.let { item.put(bar(quota.used, it, BLUE, TRACK), 4) }
+            if (quota == null) item.setOnClickListener {
                 if (!busy) { if (pool.provider == "google") connect(pool.email, false) else askKoofr() }
             }
-            row.setOnLongClickListener { if (!busy) confirmRemove(pool); true }
-            body.put(row)
+            item.setOnLongClickListener { if (!busy) confirmRemove(pool); true }
+            box.put(item, 10)
         }
-        if (pools.isNotEmpty()) body.put(label("Hold an account to remove it.", 12f, GREY), 6)
-        body.put(pill("+ Add account", BACKGROUND, BLUE, BLUE) { show(Screen.ADD) }, 16)
-
-        val login = Store.login(this)
-        if (login == null) {
-            body.put(pill("Sign in to sync", BACKGROUND, BLUE, BLUE) { pickGoogle(true) }, 8)
-            body.put(label("Saves your accounts so another phone can restore them.", 12f, GREY), 6)
-        } else {
-            body.put(label("Synced with $login", 12f, GREY), 10)
-            body.put(pill("Sign out", BACKGROUND, GREY) { confirmSignOut() }, 4)
-        }
-        body.put(pill("Refresh", BACKGROUND, GREY) { job("Refreshing…") { refresh() } }, 4)
-
-        val row = LinearLayout(this)
-        row.addView(pill("Files", PALE_BLUE, BLUE) { show(Screen.FILES) }, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, LinearLayout.LayoutParams(0, -2, 2f).apply { leftMargin = dp(12) })
-        footer.put(row, 0)
+        if (open) box.put(label("Hold an account to remove it.", 12f, GREY), 10)
+        body.put(box, 8)
     }
 
     private fun add(body: LinearLayout) {
         body.put(label("Add storage", 26f, bold = true))
         fun option(name: String, detail: String, onClick: (() -> Unit)?) {
-            val c = if (onClick != null) card(Color.WHITE, 16, BLUE) else card(Color.parseColor("#E8ECF3"))
+            val c = if (onClick != null) card(Color.WHITE, 10, BLUE) else card(Color.parseColor("#ECEEF2"))
             c.put(label(name, 17f, bold = true), 0)
             c.put(label(detail, 14f, GREY), 4)
             if (onClick != null) c.setOnClickListener { if (!busy) onClick() }

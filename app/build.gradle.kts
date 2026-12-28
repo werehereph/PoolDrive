@@ -10,8 +10,8 @@ android {
         applicationId = "com.pooldrive.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "0.4"
     }
     // Fixed key so the SHA-1 registered with Google stays the same on every build.
     signingConfigs {
