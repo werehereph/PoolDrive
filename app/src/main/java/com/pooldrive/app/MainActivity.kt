@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -174,9 +175,45 @@ class MainActivity : ComponentActivity() {
     /** Hands the files to the background service, so the app stays usable. */
     private fun upload(uris: List<Uri>) {
         if (uris.isEmpty()) return
+        val target = folder
+        val form = column().apply { setPadding(dp(20), dp(8), dp(20), 0) }
+        form.addView(label("Edit a name to rename it, or leave it as is.", 14f, GREY))
+        val fields = uris.map { uri ->
+            val original = displayName(uri)
+            val dot = original.lastIndexOf('.')
+            val ext = if (dot > 0) original.substring(dot) else ""
+            val input = EditText(this).apply { setText(original.removeSuffix(ext)); setSingleLine() }
+            form.addView(input)
+            if (ext.isNotEmpty()) form.addView(label("File type: $ext", 12f, GREY))
+            Triple(input, ext, original)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (uris.size == 1) "Rename before upload?" else "Rename ${uris.size} files before upload?")
+            .setView(ScrollView(this).apply { addView(form) })
+            .setPositiveButton("Upload") { _, _ ->
+                val names = fields.map { (input, ext, original) ->
+                    val typed = input.text.toString().trim().replace('/', '_')
+                    if (typed.isEmpty()) original else typed + ext
+                }
+                startUpload(uris, names, target)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun displayName(uri: Uri): String = try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        } ?: "file"
+    } catch (e: Exception) {
+        "file"
+    }
+
+    private fun startUpload(uris: List<Uri>, names: List<String>, target: String) {
         val clip = ClipData.newRawUri("files", uris[0])
         uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
-        val intent = Intent(this, UploadService::class.java).putExtra("folder", folder)
+        val intent = Intent(this, UploadService::class.java).putExtra("folder", target)
+            .putExtra("names", names.toTypedArray())
         intent.clipData = clip
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         startForegroundService(intent)
@@ -515,6 +552,7 @@ class MainActivity : ComponentActivity() {
             if (folder.isEmpty()) where !in folders else where == folder
         }
         if (shown.isEmpty()) body.put(label("No files here yet.", 14f, GREY))
+        if (shown.isNotEmpty() && !selecting) body.put(label("Hold a file to select several.", 12f, GREY))
         for ((pool, file) in shown) {
             val key = pool.key(file)
             val picked = key in selected
@@ -552,16 +590,7 @@ class MainActivity : ComponentActivity() {
             footer.put(pill("Share links (${chosen.size})", Color.WHITE, BLUE, BLUE) { share(chosen) }, 8)
             footer.put(pill("Download (${chosen.size})", BLUE, Color.WHITE) { download(chosen) }, 8)
         } else {
-            // At the top level "all" includes the files inside folders too.
-            val everything = if (folder.isEmpty()) files.toList() else shown
-            if (everything.isNotEmpty()) buttons(
-                pill("Select", Color.WHITE, BLUE, BLUE) { selecting = true; render() },
-                pill("Download all (${everything.size})", Color.WHITE, BLUE, BLUE) {
-                    val total = bytes(everything.sumOf { it.second.size })
-                    confirm("Download ${everything.size} file(s), $total?", "Download") { download(everything) }
-                }, 0
-            )
-            footer.put(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, 8)
+            footer.put(pill("Upload", BLUE, Color.WHITE) { chooseSource() }, 0)
         }
     }
 

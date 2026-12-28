@@ -31,7 +31,7 @@ object UploadState {
 /** Uploads queued files one by one, picking the account with the most free space. */
 class UploadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val queue = ArrayDeque<Pair<Uri, String>>()
+    private val queue = ArrayDeque<Triple<Uri, String, String?>>()
     private val main = Handler(Looper.getMainLooper())
     private var worker: Job? = null
     private var lastStart = 0
@@ -52,7 +52,8 @@ class UploadService : Service() {
 
         val folder = intent?.getStringExtra("folder").orEmpty()
         val clip = intent?.clipData
-        if (clip != null) for (i in 0 until clip.itemCount) queue.addLast(clip.getItemAt(i).uri to folder)
+        val names = intent?.getStringArrayExtra("names")
+        if (clip != null) for (i in 0 until clip.itemCount) queue.addLast(Triple(clip.getItemAt(i).uri, folder, names?.getOrNull(i)))
 
         if (worker?.isActive != true) worker = scope.launch { work() }
         return START_NOT_STICKY
@@ -63,9 +64,9 @@ class UploadService : Service() {
         UploadState.errors = ""
         var failed = 0
         while (queue.isNotEmpty()) {
-            val (uri, folder) = queue.removeFirst()
+            val (uri, folder, newName) = queue.removeFirst()
             try {
-                one(uri, folder)
+                one(uri, folder, newName)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -82,7 +83,7 @@ class UploadService : Service() {
         stopSelf(lastStart)
     }
 
-    private suspend fun one(uri: Uri, folder: String) {
+    private suspend fun one(uri: Uri, folder: String, newName: String?) {
         var name = "file"
         var temp: File? = null
         try {
@@ -95,6 +96,7 @@ class UploadService : Service() {
                     if (s >= 0 && !c.isNull(s)) size = c.getLong(s)
                 }
             }
+            if (newName != null) name = newName
             progress("Preparing $name", 0)
             if (size < 0) {
                 // Some apps hide the size, so copy the file first to measure it.

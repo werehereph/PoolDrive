@@ -16,6 +16,11 @@ import java.net.URL
 object Opener {
     suspend fun intent(c: Context, pool: Pool, file: DriveFile): Intent {
         val (url, auth) = Cloud.download(c, pool, file)
+        val kind = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(file.name.substringAfterLast('.', "").lowercase()).orEmpty()
+        if (kind.startsWith("video/") || kind.startsWith("audio/")) {
+            return Intent(c, PlayerActivity::class.java).putExtra("url", url).putExtra("auth", auth)
+        }
         val local = withContext(Dispatchers.IO) {
             val root = File(c.cacheDir, "open")
             val folder = File(root, pool.key(file).hashCode().toString())
