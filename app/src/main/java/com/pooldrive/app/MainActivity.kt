@@ -25,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
@@ -129,6 +130,16 @@ class MainActivity : ComponentActivity() {
             }
             val started = "${list.size - problems.size} download(s) started. Saving to Downloads/PoolDrive."
             message = (listOf(started) + problems).joinToString("\n")
+        }
+    }
+
+    private fun openFile(pool: Pool, file: DriveFile): Unit = job("Opening ${file.name}…") {
+        Toast.makeText(this, "Opening ${file.name}…", Toast.LENGTH_LONG).show()
+        val view = Opener.intent(this, pool, file)
+        try {
+            startActivity(view)
+        } catch (e: ActivityNotFoundException) {
+            message = "No app on this phone can open ${file.name}. Use Download instead."
         }
     }
 
@@ -636,7 +647,7 @@ class MainActivity : ComponentActivity() {
             .setTitle(file.name)
             .setItems(arrayOf("Open", "Download", "Share public link", "Stop sharing", "Rename", "Move to folder", "Delete")) { _, which ->
                 when (which) {
-                    0 -> if (file.link.isNotEmpty()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(file.link)))
+                    0 -> openFile(pool, file)
                     1 -> download(listOf(pool to file))
                     2 -> share(listOf(pool to file))
                     3 -> job("Stopping sharing…") {
