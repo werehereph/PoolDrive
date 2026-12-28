@@ -410,6 +410,19 @@ class MainActivity : ComponentActivity() {
 
     // ---- screens ----
 
+    /** One short line for a toast or popup instead of the full error. */
+    private fun shortMessage(text: String): String {
+        val first = text.substringBefore('\n')
+        return when {
+            "28433" in text -> "Account not signed in on this phone"
+            "needs sign-in" in text -> "Sign-in needed"
+            "Unable to resolve host" in text || "timeout" in text.lowercase() -> "No internet connection"
+            "Google sign-in" in text -> "Google sign-in failed"
+            first.length > 60 -> first.take(57) + "…"
+            else -> first
+        }
+    }
+
     private fun render() {
         bannerText = null
         bannerBar = null
@@ -440,7 +453,10 @@ class MainActivity : ComponentActivity() {
             Screen.ADD -> add(body)
             Screen.FILES -> filesScreen(body, footer)
         }
-        body.put(label(message, 14f, GREY))
+        if (message.isNotEmpty()) {
+            Toast.makeText(this, shortMessage(message), Toast.LENGTH_SHORT).show()
+            message = ""
+        }
 
         val root = column().apply { setBackgroundColor(BACKGROUND) }
         val here = "$screen/$folder"
@@ -868,7 +884,7 @@ class MainActivity : ComponentActivity() {
     private fun reconnectHelp(email: String, forSync: Boolean, reason: String) {
         AlertDialog.Builder(this)
             .setTitle("Can't connect $email")
-            .setMessage("Add this Google account to this phone (or sign in to it again), then tap Try again.\n\n$reason")
+            .setMessage("Add this Google account to this phone (or sign in to it again), then tap Try again.\n\n${shortMessage(reason)}")
             .setPositiveButton("Add account") { _, _ ->
                 startActivity(Intent(android.provider.Settings.ACTION_ADD_ACCOUNT)
                     .putExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES, arrayOf("com.google")))
