@@ -847,14 +847,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connect(email: String, forSync: Boolean): Unit = job("Connecting $email…") {
-        consentFor(email, if (forSync || email == Store.login(this)) SYNC_SCOPES else FILE_SCOPES)
-        if (forSync) Store.signIn(this, email)
-        else Store.change(this) {
-            val names = Store.strings(it.getJSONArray("google"))
-            if (email !in names) it.getJSONArray("google").put(email)
+        try {
+            consentFor(email, if (forSync || email == Store.login(this)) SYNC_SCOPES else FILE_SCOPES)
+            if (forSync) Store.signIn(this, email)
+            else Store.change(this) {
+                val names = Store.strings(it.getJSONArray("google"))
+                if (email !in names) it.getJSONArray("google").put(email)
+            }
+            screen = Screen.HOME
+            refresh()
+            if (Pool("google", email) !in quotas) reconnectHelp(email, forSync, message)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reconnectHelp(email, forSync, e.message ?: e.toString())
+            throw e
         }
-        screen = Screen.HOME
-        refresh()
+    }
+
+    private fun reconnectHelp(email: String, forSync: Boolean, reason: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Can't connect $email")
+            .setMessage("Add this Google account to this phone (or sign in to it again), then tap Try again.\n\n$reason")
+            .setPositiveButton("Add account") { _, _ ->
+                startActivity(Intent(android.provider.Settings.ACTION_ADD_ACCOUNT)
+                    .putExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES, arrayOf("com.google")))
+            }
+            .setNeutralButton("Try again") { _, _ -> if (!busy) connect(email, forSync) }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun askKoofr() {
