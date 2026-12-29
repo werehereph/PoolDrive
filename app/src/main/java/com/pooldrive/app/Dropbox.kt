@@ -27,7 +27,7 @@ object Dropbox {
             val items = page.getJSONArray("entries")
             for (i in 0 until items.length()) {
                 val f = items.getJSONObject(i)
-                if (f.getString(".tag") == "file") out += DriveFile(f.getString("path_lower"), f.getString("name"), f.getLong("size"), "")
+                if (f.getString(".tag") == "file") out += DriveFile(f.getString("path_lower"), f.getString("name"), f.getLong("size"), "", isoTime(f.optString("server_modified")))
             }
             if (!page.getBoolean("has_more")) return out
             page = call(t, "files/list_folder/continue", JSONObject().put("cursor", page.getString("cursor")))

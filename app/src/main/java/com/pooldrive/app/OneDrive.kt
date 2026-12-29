@@ -17,13 +17,14 @@ object OneDrive {
 
     fun files(t: String): List<DriveFile> {
         val out = mutableListOf<DriveFile>()
-        var url = "$API/special/approot/children?$" + "top=200"
+        var url = "$API/special/approot/children?$" + "top=200&" + "$" + "expand=thumbnails"
         while (url.isNotEmpty()) {
             val page = request(url, "GET", t).reply()
             val items = page.getJSONArray("value")
             for (i in 0 until items.length()) {
                 val f = items.getJSONObject(i)
-                if (f.has("file")) out += DriveFile(f.getString("id"), f.getString("name"), f.optLong("size"), f.optString("webUrl"))
+                if (f.has("file")) out += DriveFile(f.getString("id"), f.getString("name"), f.optLong("size"), f.optString("webUrl"), isoTime(f.optString("createdDateTime")),
+                    f.optJSONArray("thumbnails")?.optJSONObject(0)?.optJSONObject("medium")?.optString("url") ?: "")
             }
             url = page.optString("@odata.nextLink")
         }

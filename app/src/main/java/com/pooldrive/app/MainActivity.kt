@@ -9,6 +9,14 @@ import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.BitmapFactory
+import android.hardware.biometrics.BiometricPrompt
+import android.os.CancellationSignal
+import android.util.Base64
+import android.widget.Switch
+import androidx.annotation.RequiresApi
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -44,15 +52,27 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private val BLUE = Color.parseColor("#0B57D0")
-private val PALE_BLUE = Color.parseColor("#DBE7FB")
-private val BACKGROUND = Color.parseColor("#F5F6F8")
-private val INK = Color.parseColor("#101828")
-private val GREY = Color.parseColor("#475467")
-private val TRACK = Color.parseColor("#E4E9F2")
 private val NAVY = Color.parseColor("#0A2A5E")
-private val BORDER = Color.parseColor("#DDE1E8")
+private var PALE_BLUE = 0
+private var BACKGROUND = 0
+private var SURFACE = 0
+private var INK = 0
+private var GREY = 0
+private var TRACK = 0
+private var BORDER = 0
 
-private enum class Screen { HOME, ADD, FILES }
+private fun palette(dark: Boolean) {
+    fun c(light: String, night: String) = Color.parseColor(if (dark) night else light)
+    PALE_BLUE = c("#DBE7FB", "#1D3461")
+    BACKGROUND = c("#F5F6F8", "#0F1115")
+    SURFACE = c("#FFFFFF", "#1A1D23")
+    INK = c("#101828", "#F2F4F7")
+    GREY = c("#475467", "#A7B0C0")
+    TRACK = c("#E4E9F2", "#2A2F3A")
+    BORDER = c("#DDE1E8", "#2F3541")
+}
+
+private enum class Screen { HOME, ADD, FILES, SETTINGS }
 
 class MainActivity : ComponentActivity() {
     private var screen = Screen.HOME
@@ -267,9 +287,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val dark = flag("dark")
+        setTheme(if (dark) R.style.AppThemeDark else R.style.AppTheme)
         super.onCreate(savedInstanceState)
+        palette(dark)
         window.statusBarColor = BACKGROUND
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        if (savedInstanceState?.getBoolean("settings") == true) screen = Screen.SETTINGS
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = goBack()
         })
@@ -277,12 +301,13 @@ class MainActivity : ComponentActivity() {
         render()
         job("Loading…") { refresh() }
         // Skip when Android rebuilds the screen, so the same share isn't asked about twice.
-        if (savedInstanceState == null) receiveShare(intent)
+        if (savedInstanceState == null && !locked()) receiveShare(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        receiveShare(intent)
+        setIntent(intent)
+        if (!locked()) receiveShare(intent)
     }
 
     /** Uploads what another app, such as the gallery, sent with its Share button. */
@@ -311,12 +336,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // Lock again after a minute away, but not while briefly picking a file or account.
+        if (leftAt > 0 && System.currentTimeMillis() - leftAt > 60_000) {
+            unlocked = false
+            if (locked()) render()
+        }
+        leftAt = 0
         UploadState.listener = { uploadsChanged() }
         uploadsChanged()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("settings", screen == Screen.SETTINGS)
+    }
+
     override fun onStop() {
         UploadState.listener = null
+        leftAt = System.currentTimeMillis()
+        prompted = false
         super.onStop()
     }
 
@@ -339,6 +377,7 @@ class MainActivity : ComponentActivity() {
         if (UploadState.active) "${UploadState.text} · ${UploadState.percent}%" else UploadState.errors.trim()
 
     private fun goBack() {
+        if (locked()) return finish()
         if (busy) return
         when {
             selecting -> { selecting = false; selected.clear(); render() }
@@ -376,7 +415,7 @@ class MainActivity : ComponentActivity() {
 
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-    private fun card(color: Int = Color.WHITE, radius: Int = 10, stroke: Int? = BORDER) = column().apply {
+    private fun card(color: Int = SURFACE, radius: Int = 10, stroke: Int? = BORDER) = column().apply {
         background = shape(color, radius, stroke)
         setPadding(dp(16), dp(16), dp(16), dp(16))
     }
@@ -426,6 +465,7 @@ class MainActivity : ComponentActivity() {
     private fun render() {
         bannerText = null
         bannerBar = null
+        if (locked()) return lockScreen()
         bannerShown = UploadState.active || UploadState.errors.isNotEmpty()
         val body = column().apply { setPadding(dp(20), dp(20), dp(20), dp(12)) }
         val footer = column().apply { setPadding(dp(20), dp(8), dp(20), dp(20)) }
@@ -452,6 +492,7 @@ class MainActivity : ComponentActivity() {
             Screen.HOME -> home(body, footer)
             Screen.ADD -> add(body)
             Screen.FILES -> filesScreen(body, footer)
+            Screen.SETTINGS -> settings(body)
         }
         if (message.isNotEmpty()) {
             Toast.makeText(this, shortMessage(message), Toast.LENGTH_SHORT).show()
@@ -489,10 +530,10 @@ class MainActivity : ComponentActivity() {
         val pools = pools()
         if (pools.isEmpty()) body.put(label("No accounts connected.", 14f, GREY), 8)
         for ((provider, group) in pools.groupBy { it.provider }) providerCard(body, provider, group)
-        body.put(pill("+ Add account", Color.WHITE, BLUE, BORDER) { show(Screen.ADD) }, 12)
+        body.put(pill("+ Add account", SURFACE, BLUE, BORDER) { show(Screen.ADD) }, 12)
 
         val row = LinearLayout(this)
-        row.addView(pill("Files", Color.WHITE, BLUE, BLUE) { show(Screen.FILES) }, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(pill("Files", SURFACE, BLUE, BLUE) { show(Screen.FILES) }, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(uploadButton(), LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
         footer.put(row, 0)
     }
@@ -508,13 +549,13 @@ class MainActivity : ComponentActivity() {
             contentDescription = "PoolDrive logo"
         }, LinearLayout.LayoutParams(dp(40), dp(40)))
         val titles = column()
-        titles.addView(label("PoolDrive", 20f, NAVY, true))
+        titles.addView(label("PoolDrive", 20f, INK, true))
         titles.addView(label(login ?: "Not signed in", 12f, GREY))
         row.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
         row.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_menu)
             contentDescription = "Menu"
-            background = shape(Color.WHITE, 8, BORDER)
+            background = shape(SURFACE, 8, BORDER)
             setPadding(dp(10), dp(10), dp(10), dp(10))
             setOnClickListener { menuOpen = !menuOpen; render() }
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
@@ -522,14 +563,13 @@ class MainActivity : ComponentActivity() {
 
         if (!menuOpen) return
         val menu = card()
-        menu.put(pill("Files", Color.WHITE, INK, BORDER) { menuOpen = false; show(Screen.FILES) }, 0)
-        menu.put(pill("Add account", Color.WHITE, INK, BORDER) { menuOpen = false; show(Screen.ADD) }, 8)
-        menu.put(pill("Refresh", Color.WHITE, INK, BORDER) { menuOpen = false; job("Refreshing…") { refresh() } }, 8)
+        menu.put(pill("Settings", SURFACE, INK, BORDER) { menuOpen = false; show(Screen.SETTINGS) }, 0)
+        menu.put(pill("Refresh", SURFACE, INK, BORDER) { menuOpen = false; job("Refreshing…") { refresh() } }, 8)
         if (login == null) {
             menu.put(pill("Sign in to sync", BLUE, Color.WHITE) { menuOpen = false; pickGoogle(true) }, 8)
             menu.put(label("Lets another phone restore your accounts.", 12f, GREY), 6)
         } else {
-            menu.put(pill("Sign out", Color.WHITE, INK, BORDER) { menuOpen = false; confirmSignOut() }, 8)
+            menu.put(pill("Sign out", SURFACE, INK, BORDER) { menuOpen = false; confirmSignOut() }, 8)
         }
         body.put(menu, 8)
     }
@@ -539,7 +579,10 @@ class MainActivity : ComponentActivity() {
         val open = provider in expanded
         val box = card()
         val head = column().apply { minimumHeight = dp(44) }
-        head.put(label(group.first().title + if (open) "  ▲" else "  ▼", 16f, INK, true), 0)
+        val top = LinearLayout(this)
+        top.addView(label(group.first().title, 16f, INK, true), LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(label(if (open) "▴" else "▾", 14f, GREY))
+        head.put(top, 0)
         val free = group.mapNotNull { quotas[it] }.filter { it.limit != null }.sumOf { it.free }
         val offline = group.count { it !in quotas }
         var detail = "${group.size} account(s) · ${bytes(free)} free"
@@ -581,7 +624,7 @@ class MainActivity : ComponentActivity() {
     private fun add(body: LinearLayout) {
         body.put(label("Add storage", 26f, bold = true))
         fun option(name: String, detail: String, onClick: (() -> Unit)?) {
-            val c = if (onClick != null) card(Color.WHITE, 10, BLUE) else card(Color.parseColor("#ECEEF2"))
+            val c = if (onClick != null) card(SURFACE, 10, BLUE) else card(TRACK)
             c.put(label(name, 17f, bold = true), 0)
             c.put(label(detail, 14f, GREY), 4)
             if (onClick != null) c.setOnClickListener { if (!busy) onClick() }
@@ -622,8 +665,17 @@ class MainActivity : ComponentActivity() {
             val picked = key in selected
             val row = if (picked) card(PALE_BLUE, 10, BLUE) else card()
             val mark = if (!selecting) "" else if (picked) "☑  " else "☐  "
-            row.put(label(mark + file.name, 15f, bold = true), 0)
-            row.put(label("${bytes(file.size)} · ${pool.email}", 14f, GREY), 4)
+            val info = column()
+            info.put(label(mark + file.name, 15f, bold = true), 0)
+            val date = if (file.time > 0) " · " + java.text.SimpleDateFormat("MMM d, yyyy", Locale.US).format(java.util.Date(file.time)) else ""
+            info.put(label("${bytes(file.size)}$date", 14f, GREY), 4)
+            info.put(label(pool.email, 13f, GREY), 2)
+            if (flag("thumbs")) {
+                val line = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                line.addView(thumbnail(pool, file), LinearLayout.LayoutParams(dp(56), dp(56)))
+                line.addView(info, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
+                row.put(line, 0)
+            } else row.put(info, 0)
             row.setOnClickListener {
                 if (!busy) { if (selecting) toggle(key) else fileMenu(pool, file) }
             }
@@ -645,13 +697,12 @@ class MainActivity : ComponentActivity() {
             val chosen = shown.filter { (pool, file) -> pool.key(file) in selected }
             val all = shown.isNotEmpty() && chosen.size == shown.size
             buttons(
-                pill(if (all) "Select none" else "Select all", Color.WHITE, BLUE, BLUE) {
+                pill(if (all) "Select none" else "Select all", SURFACE, BLUE, BLUE) {
                     if (all) selected.clear() else shown.forEach { (pool, file) -> selected.add(pool.key(file)) }
                     render()
                 },
-                pill("Cancel", Color.WHITE, INK, BORDER) { goBack() }, 0
+                pill("Cancel", SURFACE, INK, BORDER) { goBack() }, 0
             )
-            footer.put(pill("Share links (${chosen.size})", Color.WHITE, BLUE, BLUE) { share(chosen) }, 8)
             footer.put(pill("Download (${chosen.size})", BLUE, Color.WHITE) { download(chosen) }, 8)
         } else {
             footer.put(uploadButton(), 0)
@@ -661,6 +712,175 @@ class MainActivity : ComponentActivity() {
     private fun toggle(key: String) {
         if (!selected.remove(key)) selected.add(key)
         render()
+    }
+
+    // ---- settings, thumbnails and lock ----
+
+    private fun prefs() = getSharedPreferences("ui", MODE_PRIVATE)
+
+    private fun flag(key: String) = prefs().getBoolean(key, false)
+
+    private fun locked() = !unlocked && prefs().contains("hash")
+
+    private fun settings(body: LinearLayout) {
+        body.put(label("Settings", 26f, bold = true))
+        fun option(name: String, on: Boolean, change: (Boolean) -> Unit) {
+            val box = card()
+            box.put(Switch(this).apply {
+                text = name
+                textSize = 16f
+                setTextColor(INK)
+                minHeight = dp(44)
+                isChecked = on
+                setOnCheckedChangeListener { _, value -> change(value) }
+            }, 0)
+            body.put(box, 12)
+        }
+        option("Dark theme", flag("dark")) { prefs().edit().putBoolean("dark", it).apply(); recreate() }
+        option("Show file thumbnails", flag("thumbs")) { prefs().edit().putBoolean("thumbs", it).apply() }
+        val hasLock = prefs().contains("hash")
+        option("App password", hasLock) { if (it) newPassword() else removePassword() }
+        if (hasLock && Build.VERSION.SDK_INT >= 28) {
+            option("Unlock with biometrics", flag("bio")) { on ->
+                // Confirm that biometrics work before relying on them.
+                if (on) biometric({ prefs().edit().putBoolean("bio", true).apply(); render() }, { render() })
+                else prefs().edit().putBoolean("bio", false).apply()
+            }
+        }
+    }
+
+    private fun passwordField(text: String) = EditText(this).apply {
+        hint = text
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    }
+
+    private fun hash(password: String, salt: String): String {
+        val spec = PBEKeySpec(password.toCharArray(), salt.toByteArray(), 100_000, 256)
+        val key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        return Base64.encodeToString(key, Base64.NO_WRAP)
+    }
+
+    private fun matches(password: String) =
+        hash(password, prefs().getString("salt", "")!!) == prefs().getString("hash", null)
+
+    private fun newPassword() {
+        val first = passwordField("New password (4 or more)")
+        val second = passwordField("Repeat password")
+        val form = column().apply { setPadding(dp(20), dp(8), dp(20), 0); addView(first); addView(second) }
+        AlertDialog.Builder(this)
+            .setTitle("Set app password")
+            .setView(form)
+            .setPositiveButton("Save") { _, _ ->
+                val value = first.text.toString()
+                if (value.length >= 4 && value == second.text.toString()) {
+                    val salt = java.util.UUID.randomUUID().toString()
+                    prefs().edit().putString("salt", salt).putString("hash", hash(value, salt)).apply()
+                    unlocked = true
+                } else Toast.makeText(this, "Passwords too short or don't match", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { render() }
+            .show()
+    }
+
+    private fun removePassword() {
+        val input = passwordField("Current password")
+        AlertDialog.Builder(this)
+            .setTitle("Turn off app password")
+            .setView(input)
+            .setPositiveButton("Turn off") { _, _ ->
+                if (matches(input.text.toString())) prefs().edit().remove("hash").remove("salt").remove("bio").apply()
+                else Toast.makeText(this, "Wrong password", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { render() }
+            .show()
+    }
+
+    private fun unlock() {
+        unlocked = true
+        render()
+        receiveShare(intent)
+        setIntent(Intent(this, MainActivity::class.java))
+    }
+
+    private fun lockScreen() {
+        val root = column().apply {
+            setBackgroundColor(BACKGROUND)
+            gravity = Gravity.CENTER
+            setPadding(dp(32), dp(32), dp(32), dp(32))
+        }
+        val input = passwordField("Password").apply { setTextColor(INK); setHintTextColor(GREY) }
+        root.put(label("PoolDrive is locked", 22f, bold = true), 0)
+        root.put(input, 16)
+        root.put(label("Unlock", 16f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(52)
+            background = shape(BLUE, 8)
+            setOnClickListener {
+                if (matches(input.text.toString())) unlock()
+                else Toast.makeText(this@MainActivity, "Wrong password", Toast.LENGTH_SHORT).show()
+            }
+        }, 16)
+        if (flag("bio") && Build.VERSION.SDK_INT >= 28) {
+            root.put(pill("Use biometrics", SURFACE, BLUE, BLUE) { biometric({ unlock() }) }.apply { alpha = 1f }, 12)
+        }
+        setContentView(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (locked() && flag("bio") && !prompted && Build.VERSION.SDK_INT >= 28) {
+            prompted = true
+            biometric({ unlock() })
+        }
+    }
+
+    @RequiresApi(28)
+    private fun biometric(success: () -> Unit, failure: () -> Unit = {}) {
+        BiometricPrompt.Builder(this)
+            .setTitle("Unlock PoolDrive")
+            .setNegativeButton("Use password", mainExecutor) { _, _ -> failure() }
+            .build()
+            .authenticate(CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = success()
+                override fun onAuthenticationError(code: Int, text: CharSequence) {
+                    Toast.makeText(this@MainActivity, text, Toast.LENGTH_SHORT).show()
+                    failure()
+                }
+            })
+    }
+
+    /** A picture from the provider, or the file type when there is none. */
+    private fun thumbnail(pool: Pool, file: DriveFile): View {
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = shape(TRACK, 8)
+            clipToOutline = true
+        }
+        val cached = thumbs.get(file.thumb)
+        if (cached != null) image.setImageBitmap(cached)
+        else if (file.thumb.isNotEmpty()) lifecycleScope.launch {
+            try {
+                val token = if (pool.provider == "google") silentToken(this@MainActivity, pool.email) else null
+                val bitmap = withContext(Dispatchers.IO) {
+                    val c = java.net.URL(file.thumb).openConnection()
+                    if (token != null) c.setRequestProperty("Authorization", "Bearer $token")
+                    c.getInputStream().use { BitmapFactory.decodeStream(it) }
+                } ?: return@launch
+                thumbs.put(file.thumb, bitmap)
+                image.setImageBitmap(bitmap)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Keep the plain box.
+            }
+        }
+        if (file.thumb.isNotEmpty()) return image
+        return label(file.name.substringAfterLast('.', "file").take(4).uppercase(), 12f, GREY, true).apply {
+            gravity = Gravity.CENTER
+            background = shape(TRACK, 8)
+        }
     }
 
     // ---- dialogs ----
@@ -1004,6 +1224,10 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private var unlocked = false
+        private var leftAt = 0L
+        private var prompted = false
+        private val thumbs = android.util.LruCache<String, android.graphics.Bitmap>(100)
         private const val SETUP_HINT =
             "Check the Google Cloud setup: Android client with package com.pooldrive.app and the SHA-1 from the README, " +
                 "and this Gmail added as a test user."

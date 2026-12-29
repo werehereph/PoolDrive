@@ -53,7 +53,7 @@ object Koofr {
         val out = mutableListOf<DriveFile>()
         for (i in 0 until list.length()) {
             val f = list.getJSONObject(i)
-            if (f.optString("type") == "file") out += DriveFile(f.getString("name"), f.getString("name"), f.optLong("size"), "$BASE/")
+            if (f.optString("type") == "file") out += DriveFile(f.getString("name"), f.getString("name"), f.optLong("size"), "$BASE/", f.optLong("modified"))
         }
         return out
     }

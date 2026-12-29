@@ -12,7 +12,10 @@ data class Quota(val limit: Long?, val used: Long) {
     val free: Long get() = limit?.let { (it - used).coerceAtLeast(0) } ?: Long.MAX_VALUE
 }
 
-data class DriveFile(val id: String, val name: String, val size: Long, val link: String)
+data class DriveFile(val id: String, val name: String, val size: Long, val link: String, val time: Long = 0, val thumb: String = "")
+
+/** ISO date from a provider, as milliseconds; 0 if missing. */
+fun isoTime(s: String): Long = try { java.time.Instant.parse(s).toEpochMilli() } catch (e: Exception) { 0 }
 
 /** Minimal Drive v3 REST calls. All functions block, so call them off the main thread. */
 object Drive {
@@ -52,13 +55,13 @@ object Drive {
         var page = ""
         do {
             val url = "$API/files?q=trashed%3Dfalse%20and%20mimeType!%3D%27application%2Fvnd.google-apps.folder%27&pageSize=200&orderBy=createdTime%20desc" +
-                "&fields=nextPageToken,files(id,name,size,webViewLink)" +
+                "&fields=nextPageToken,files(id,name,size,webViewLink,createdTime,thumbnailLink)" +
                 if (page.isEmpty()) "" else "&pageToken=$page"
             val res = open(url, token).json()
             val list = res.getJSONArray("files")
             for (i in 0 until list.length()) {
                 val f = list.getJSONObject(i)
-                out += DriveFile(f.getString("id"), f.getString("name"), f.optString("size", "0").toLong(), f.optString("webViewLink"))
+                out += DriveFile(f.getString("id"), f.getString("name"), f.optString("size", "0").toLong(), f.optString("webViewLink"), isoTime(f.optString("createdTime")), f.optString("thumbnailLink"))
             }
             page = res.optString("nextPageToken")
         } while (page.isNotEmpty())
