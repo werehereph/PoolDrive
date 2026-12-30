@@ -643,8 +643,8 @@ class MainActivity : ComponentActivity() {
     private fun filesScreen(body: LinearLayout, footer: LinearLayout) {
         body.put(label(pathTitle(folder), 26f, bold = true))
         val folders = Store.folders(this)
+        toolbar(body)
         if (!selecting) {
-            body.put(pill("+ New folder", BACKGROUND, BLUE, BLUE) { newFolder() })
             for (name in folders.filter { Store.parent(it) == folder }) {
                 val row = card(PALE_BLUE)
                 row.put(label(name.substringAfterLast('/'), 16f, BLUE, true), 0)
@@ -660,7 +660,6 @@ class MainActivity : ComponentActivity() {
         }
         if (shown.isEmpty()) body.put(label("No files here yet.", 14f, GREY))
         if (shown.isNotEmpty() && !selecting) body.put(label("Hold a file to select several. Hold Upload for other files.", 12f, GREY))
-        if (shown.isNotEmpty()) viewSwitch(body)
         val view = viewOf(folder)
         if (view == GRID) grid(body, shown)
         else for ((pool, file) in shown) {
@@ -693,13 +692,19 @@ class MainActivity : ComponentActivity() {
             // Only what is on screen counts, in case a refresh removed or moved a file.
             val chosen = shown.filter { (pool, file) -> pool.key(file) in selected }
             val all = shown.isNotEmpty() && chosen.size == shown.size
-            buttons(
+            val top = LinearLayout(this)
+            listOf(
                 pill(if (all) "Select none" else "Select all", SURFACE, BLUE, BLUE) {
                     if (all) selected.clear() else shown.forEach { (pool, file) -> selected.add(pool.key(file)) }
                     render()
                 },
-                pill("Cancel", SURFACE, INK, BORDER) { goBack() }, 0
-            )
+                pill("Details", SURFACE, BLUE, BLUE) { showDetails(chosen) },
+                pill("Cancel", SURFACE, INK, BORDER) { goBack() }
+            ).forEachIndexed { n, button ->
+                button.textSize = 14f
+                top.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply { if (n > 0) leftMargin = dp(12) })
+            }
+            footer.put(top, 0)
             buttons(
                 pill("Move (${chosen.size})", SURFACE, BLUE, BLUE) { move(chosen) },
                 pill("Download (${chosen.size})", BLUE, Color.WHITE) { download(chosen) }, 8
@@ -712,22 +717,30 @@ class MainActivity : ComponentActivity() {
     private fun viewOf(path: String) =
         prefs().getInt("view:$path", if (flag("thumbs")) THUMBS else DETAILS)
 
-    /** Details, Thumbnails or Grid, remembered for each folder. */
-    private fun viewSwitch(body: LinearLayout) {
-        val current = viewOf(folder)
+    /** New folder and Item view, side by side. The view is remembered for each folder. */
+    private fun toolbar(body: LinearLayout) {
         val line = LinearLayout(this)
-        listOf("Details", "Thumbnails", "Grid").forEachIndexed { i, name ->
-            val on = i == current
-            val button = label(name, 13f, if (on) Color.WHITE else BLUE, true).apply {
-                gravity = Gravity.CENTER
-                minHeight = dp(40)
-                background = shape(if (on) BLUE else SURFACE, 8, if (on) BLUE else BORDER)
-                isSelected = on
-                setOnClickListener { prefs().edit().putInt("view:$folder", i).apply(); render() }
-            }
-            line.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(8) })
+        fun add(value: String, onClick: () -> Unit) {
+            val gap = if (line.childCount > 0) dp(12) else 0
+            line.addView(pill(value, SURFACE, BLUE, BLUE, onClick),
+                LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = gap })
         }
+        if (!selecting) add("+ New folder") { newFolder() }
+        add("Item view ▾") { chooseView() }
         body.put(line)
+    }
+
+    private fun chooseView() {
+        val path = folder
+        AlertDialog.Builder(this)
+            .setTitle("Item view")
+            .setSingleChoiceItems(arrayOf("Details", "Thumbnails", "Grid"), viewOf(path)) { dialog, i ->
+                prefs().edit().putInt("view:$path", i).apply()
+                dialog.dismiss()
+                render()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun tapFile(view: View, pool: Pool, file: DriveFile) {
@@ -741,29 +754,69 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Three square thumbnails per row, with the file name underneath. */
+    /** Edge-to-edge square thumbnails, three per row. Tapping one shows its name and actions. */
     private fun grid(body: LinearLayout, shown: List<Pair<Pool, DriveFile>>) {
-        // Screen width, less the page margins (20 + 20) and the two gaps (8 + 8).
-        val size = (resources.displayMetrics.widthPixels - dp(56)) / 3
+        if (shown.isEmpty()) return
+        val size = resources.displayMetrics.widthPixels / 3
+        val tiles = column()
         for (three in shown.chunked(3)) {
             val line = LinearLayout(this)
-            three.forEachIndexed { i, (pool, file) ->
-                val picked = pool.key(file) in selected
-                val mark = if (!selecting) "" else if (picked) "☑ " else "☐ "
-                val cell = column().apply {
-                    background = shape(if (picked) PALE_BLUE else SURFACE, 10, if (picked) BLUE else BORDER)
-                    setPadding(dp(4), dp(4), dp(4), dp(6))
+            for ((pool, file) in three) {
+                val cell = android.widget.FrameLayout(this).apply { contentDescription = file.name }
+                cell.addView(thumbnail(pool, file, 0), android.widget.FrameLayout.LayoutParams(-1, -1))
+                if (selecting) {
+                    val picked = pool.key(file) in selected
+                    if (picked) cell.addView(View(this).apply { setBackgroundColor(Color.parseColor("#660B57D0")) },
+                        android.widget.FrameLayout.LayoutParams(-1, -1))
+                    val mark = label(if (picked) "✓" else "", 14f, Color.WHITE, true).apply {
+                        gravity = Gravity.CENTER
+                        background = shape(if (picked) BLUE else Color.parseColor("#55000000"), 12, Color.WHITE)
+                    }
+                    cell.addView(mark, android.widget.FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+                        setMargins(dp(6), dp(6), 0, 0)
+                    })
                 }
-                cell.addView(thumbnail(pool, file), LinearLayout.LayoutParams(-1, size - dp(8)))
-                cell.put(label(mark + file.name, 12f).apply {
-                    setSingleLine()
-                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                }, 4)
                 tapFile(cell, pool, file)
-                line.addView(cell, LinearLayout.LayoutParams(size, -2).apply { if (i > 0) leftMargin = dp(8) })
+                line.addView(cell, LinearLayout.LayoutParams(0, size, 1f))
             }
-            body.put(line, 8)
+            // Empty places keep the last row's tiles the same size as the others.
+            repeat(3 - three.size) { line.addView(View(this), LinearLayout.LayoutParams(0, size, 1f)) }
+            tiles.addView(line)
         }
+        // Reach past the page margins to both edges of the screen.
+        body.clipToPadding = false
+        body.addView(tiles, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(12)
+            leftMargin = -dp(20)
+            rightMargin = -dp(20)
+        })
+    }
+
+    private fun day(time: Long) =
+        java.text.SimpleDateFormat("MMM d, yyyy h:mm a", Locale.US).format(java.util.Date(time))
+
+    private fun showDetails(list: List<Pair<Pool, DriveFile>>) {
+        if (list.isEmpty()) {
+            Toast.makeText(this, "Select a file first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        fun about(pool: Pool, file: DriveFile) = listOfNotNull(
+            "Name: ${file.name}",
+            "Type: ${file.name.substringAfterLast('.', "unknown").uppercase()}",
+            "Size: ${bytes(file.size)}",
+            if (file.time > 0) "Date: ${day(file.time)}" else null,
+            "Folder: ${pathTitle(Store.folderOf(this, pool.key(file)).ifEmpty { "" })}",
+            "Stored in: ${pool.title}",
+            "Account: ${pool.email}"
+        ).joinToString("\n")
+        val total = "${list.size} files, ${bytes(list.sumOf { it.second.size })} in total"
+        val text = if (list.size == 1) about(list[0].first, list[0].second)
+            else total + "\n\n" + list.joinToString("\n\n") { about(it.first, it.second) }
+        AlertDialog.Builder(this)
+            .setTitle("Details")
+            .setMessage(text)
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     private fun toggle(key: String) {
@@ -908,10 +961,10 @@ class MainActivity : ComponentActivity() {
     }
 
     /** A picture from the provider, or the file type when there is none. */
-    private fun thumbnail(pool: Pool, file: DriveFile): View {
+    private fun thumbnail(pool: Pool, file: DriveFile, radius: Int = 8): View {
         val image = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = shape(TRACK, 8)
+            background = shape(TRACK, radius)
             clipToOutline = true
         }
         val cached = thumbs.get(file.thumb)
@@ -935,7 +988,7 @@ class MainActivity : ComponentActivity() {
         if (file.thumb.isNotEmpty()) return image
         return label(file.name.substringAfterLast('.', "file").take(4).uppercase(), 12f, GREY, true).apply {
             gravity = Gravity.CENTER
-            background = shape(TRACK, 8)
+            background = shape(TRACK, radius)
         }
     }
 
@@ -1079,17 +1132,18 @@ class MainActivity : ComponentActivity() {
     private fun fileMenu(pool: Pool, file: DriveFile) {
         AlertDialog.Builder(this)
             .setTitle(file.name)
-            .setItems(arrayOf("Open", "Download", "Share public link", "Stop sharing", "Rename", "Move to folder", "Delete")) { _, which ->
+            .setItems(arrayOf("Open", "Details", "Download", "Share public link", "Stop sharing", "Rename", "Move to folder", "Delete")) { _, which ->
                 when (which) {
                     0 -> openFile(pool, file)
-                    1 -> download(listOf(pool to file))
-                    2 -> share(listOf(pool to file))
-                    3 -> job("Stopping sharing…") {
+                    1 -> showDetails(listOf(pool to file))
+                    2 -> download(listOf(pool to file))
+                    3 -> share(listOf(pool to file))
+                    4 -> job("Stopping sharing…") {
                         Cloud.unshare(this, pool, file)
                         message = "${file.name}: public link turned off."
                     }
-                    4 -> ask("Rename file", file.name) { renameFile(pool, file, it) }
-                    5 -> move(listOf(pool to file))
+                    5 -> ask("Rename file", file.name) { renameFile(pool, file, it) }
+                    6 -> move(listOf(pool to file))
                     else -> confirm("Delete ${file.name}?", "Delete") {
                         job("Deleting…") {
                             Cloud.delete(this, pool, file)
@@ -1307,7 +1361,7 @@ class MainActivity : ComponentActivity() {
         private var prompted = false
         private val thumbs = android.util.LruCache<String, android.graphics.Bitmap>(100)
         private const val SETUP_HINT =
-            "Check the Google Cloud setup: Android client with package com.pooldrive.app and the SHA-1 from the README, " +
+            "Check the Google Cloud setup: Android client with this package name and signing SHA-1, " +
                 "and this Gmail added as a test user."
     }
 }

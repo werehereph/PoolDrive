@@ -15,9 +15,9 @@ An Android app that brings the free storage of several cloud accounts together i
 
 ## Files and folders
 - Create folders inside folders, and rename or delete them.
-- View each folder as Details, Thumbnails or Grid. The app remembers the choice.
+- Choose Details, Thumbnails or Grid from Item view. Each folder remembers its own.
 - Select several files, or all of them, to move or download together.
-- Open, rename, move and delete files. Videos and audio play inside the app.
+- Open, rename, move and delete files, and see their details. Videos and audio play inside the app.
 - Downloads are saved to Downloads/PoolDrive.
 
 ## Sharing
