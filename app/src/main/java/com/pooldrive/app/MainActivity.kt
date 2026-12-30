@@ -660,7 +660,10 @@ class MainActivity : ComponentActivity() {
         }
         if (shown.isEmpty()) body.put(label("No files here yet.", 14f, GREY))
         if (shown.isNotEmpty() && !selecting) body.put(label("Hold a file to select several. Hold Upload for other files.", 12f, GREY))
-        for ((pool, file) in shown) {
+        if (shown.isNotEmpty()) viewSwitch(body)
+        val view = viewOf(folder)
+        if (view == GRID) grid(body, shown)
+        else for ((pool, file) in shown) {
             val key = pool.key(file)
             val picked = key in selected
             val row = if (picked) card(PALE_BLUE, 10, BLUE) else card()
@@ -670,19 +673,13 @@ class MainActivity : ComponentActivity() {
             val date = if (file.time > 0) " · " + java.text.SimpleDateFormat("MMM d, yyyy", Locale.US).format(java.util.Date(file.time)) else ""
             info.put(label("${bytes(file.size)}$date", 14f, GREY), 4)
             info.put(label(pool.email, 13f, GREY), 2)
-            if (flag("thumbs")) {
+            if (view == THUMBS) {
                 val line = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
                 line.addView(thumbnail(pool, file), LinearLayout.LayoutParams(dp(56), dp(56)))
                 line.addView(info, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
                 row.put(line, 0)
             } else row.put(info, 0)
-            row.setOnClickListener {
-                if (!busy) { if (selecting) toggle(key) else fileMenu(pool, file) }
-            }
-            row.setOnLongClickListener {
-                if (!busy) { selecting = true; toggle(key) }
-                true
-            }
+            tapFile(row, pool, file)
             body.put(row)
         }
 
@@ -703,9 +700,69 @@ class MainActivity : ComponentActivity() {
                 },
                 pill("Cancel", SURFACE, INK, BORDER) { goBack() }, 0
             )
-            footer.put(pill("Download (${chosen.size})", BLUE, Color.WHITE) { download(chosen) }, 8)
+            buttons(
+                pill("Move (${chosen.size})", SURFACE, BLUE, BLUE) { move(chosen) },
+                pill("Download (${chosen.size})", BLUE, Color.WHITE) { download(chosen) }, 8
+            )
         } else {
             footer.put(uploadButton(), 0)
+        }
+    }
+
+    private fun viewOf(path: String) =
+        prefs().getInt("view:$path", if (flag("thumbs")) THUMBS else DETAILS)
+
+    /** Details, Thumbnails or Grid, remembered for each folder. */
+    private fun viewSwitch(body: LinearLayout) {
+        val current = viewOf(folder)
+        val line = LinearLayout(this)
+        listOf("Details", "Thumbnails", "Grid").forEachIndexed { i, name ->
+            val on = i == current
+            val button = label(name, 13f, if (on) Color.WHITE else BLUE, true).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(40)
+                background = shape(if (on) BLUE else SURFACE, 8, if (on) BLUE else BORDER)
+                isSelected = on
+                setOnClickListener { prefs().edit().putInt("view:$folder", i).apply(); render() }
+            }
+            line.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(8) })
+        }
+        body.put(line)
+    }
+
+    private fun tapFile(view: View, pool: Pool, file: DriveFile) {
+        val key = pool.key(file)
+        view.setOnClickListener {
+            if (!busy) { if (selecting) toggle(key) else fileMenu(pool, file) }
+        }
+        view.setOnLongClickListener {
+            if (!busy) { selecting = true; toggle(key) }
+            true
+        }
+    }
+
+    /** Three square thumbnails per row, with the file name underneath. */
+    private fun grid(body: LinearLayout, shown: List<Pair<Pool, DriveFile>>) {
+        // Screen width, less the page margins (20 + 20) and the two gaps (8 + 8).
+        val size = (resources.displayMetrics.widthPixels - dp(56)) / 3
+        for (three in shown.chunked(3)) {
+            val line = LinearLayout(this)
+            three.forEachIndexed { i, (pool, file) ->
+                val picked = pool.key(file) in selected
+                val mark = if (!selecting) "" else if (picked) "☑ " else "☐ "
+                val cell = column().apply {
+                    background = shape(if (picked) PALE_BLUE else SURFACE, 10, if (picked) BLUE else BORDER)
+                    setPadding(dp(4), dp(4), dp(4), dp(6))
+                }
+                cell.addView(thumbnail(pool, file), LinearLayout.LayoutParams(-1, size - dp(8)))
+                cell.put(label(mark + file.name, 12f).apply {
+                    setSingleLine()
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                }, 4)
+                tapFile(cell, pool, file)
+                line.addView(cell, LinearLayout.LayoutParams(size, -2).apply { if (i > 0) leftMargin = dp(8) })
+            }
+            body.put(line, 8)
         }
     }
 
@@ -737,7 +794,6 @@ class MainActivity : ComponentActivity() {
             body.put(box, 12)
         }
         option("Dark theme", flag("dark")) { prefs().edit().putBoolean("dark", it).apply(); recreate() }
-        option("Show file thumbnails", flag("thumbs")) { prefs().edit().putBoolean("thumbs", it).apply() }
         val hasLock = prefs().contains("hash")
         option("App password", hasLock) { if (it) newPassword() else removePassword() }
         if (hasLock && Build.VERSION.SDK_INT >= 28) {
@@ -923,35 +979,44 @@ class MainActivity : ComponentActivity() {
         ask("New folder", "") { name -> job("Creating folder…") { createFolder(join(parent, name)) } }
     }
 
-    /** Lets a shared file go into any folder, moving down and back up the tree. */
-    private fun pickFolder(at: String, done: (String) -> Unit) {
-        val children = Store.folders(this).filter { Store.parent(it) == at }
-        val up = if (at.isEmpty()) emptyList() else listOf("⬅  Back")
+    /**
+     * Browses one level at a time. With [from] set (moving), it starts inside that folder,
+     * "Other location" leads outside it, and [from] itself is not offered again.
+     */
+    private fun pickFolder(at: String, from: String? = null, done: (String) -> Unit) {
+        val children = Store.folders(this).filter { Store.parent(it) == at && it != from }
+        val up = when {
+            at.isEmpty() -> emptyList()
+            at == from -> listOf("↗  Other location")
+            else -> listOf("⬅  Back")
+        }
         val rows = up + children.map { "📁  " + it.substringAfterLast('/') }
-        AlertDialog.Builder(this)
-            .setTitle("Upload to: ${pathTitle(at)}")
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("${if (from == null) "Upload to" else "Move to"}: ${pathTitle(at)}")
             .setItems(rows.toTypedArray()) { _, i ->
-                pickFolder(if (i < up.size) Store.parent(at) else children[i - up.size], done)
+                pickFolder(if (i < up.size) Store.parent(at) else children[i - up.size], from, done)
             }
-            .setPositiveButton("Upload here") { _, _ -> done(at) }
             .setNeutralButton("New folder") { _, _ ->
                 ask("New folder", "") { name ->
                     lifecycleScope.launch {
                         val path = join(at, name)
                         try {
                             createFolder(path)
-                            pickFolder(path, done)
+                            render()
+                            pickFolder(path, from, done)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             Toast.makeText(this@MainActivity, e.message ?: "Could not create the folder.", Toast.LENGTH_LONG).show()
-                            pickFolder(at, done)
+                            pickFolder(at, from, done)
                         }
                     }
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+        // The files are already in [from], so there is nothing to do there.
+        if (at != from) dialog.setPositiveButton(if (from == null) "Upload here" else "Move here") { _, _ -> done(at) }
+        dialog.show()
     }
 
     private fun folderMenu(name: String) {
@@ -976,6 +1041,14 @@ class MainActivity : ComponentActivity() {
             val where = config.getJSONObject("where")
             where.keys().asSequence().toList().forEach { where.put(it, moved(where.getString(it))) }
         }
+        val edit = prefs().edit()
+        for ((key, value) in prefs().all) {
+            val path = key.removePrefix("view:")
+            if (path != key && value is Int && Store.within(path, old)) {
+                edit.remove(key).putInt("view:" + new + path.removePrefix(old), value)
+            }
+        }
+        edit.apply()
     }
 
     private fun deleteFolder(name: String, withFiles: Boolean): Unit = job("Deleting…") {
@@ -1016,7 +1089,7 @@ class MainActivity : ComponentActivity() {
                         message = "${file.name}: public link turned off."
                     }
                     4 -> ask("Rename file", file.name) { renameFile(pool, file, it) }
-                    5 -> moveFile(pool, file)
+                    5 -> move(listOf(pool to file))
                     else -> confirm("Delete ${file.name}?", "Delete") {
                         job("Deleting…") {
                             Cloud.delete(this, pool, file)
@@ -1041,19 +1114,21 @@ class MainActivity : ComponentActivity() {
         refresh()
     }
 
-    private fun moveFile(pool: Pool, file: DriveFile) {
-        val names = listOf("") + Store.folders(this)
-        AlertDialog.Builder(this)
-            .setTitle("Move to")
-            .setItems(names.map { pathTitle(it) }.toTypedArray()) { _, i ->
-                job("Moving…") {
-                    Store.change(this) {
-                        val where = it.getJSONObject("where")
-                        if (names[i].isEmpty()) where.remove(pool.key(file)) else where.put(pool.key(file), names[i])
+    private fun move(list: List<Pair<Pool, DriveFile>>) {
+        if (list.isEmpty()) return
+        pickFolder(folder, folder) { target ->
+            selecting = false
+            selected.clear()
+            job("Moving…") {
+                Store.change(this) {
+                    val where = it.getJSONObject("where")
+                    for ((pool, file) in list) {
+                        if (target.isEmpty()) where.remove(pool.key(file)) else where.put(pool.key(file), target)
                     }
                 }
+                message = "Moved ${list.size} file(s) to ${pathTitle(target)}."
             }
-            .show()
+        }
     }
 
     private fun confirmRemove(pool: Pool): Unit = confirm("Remove ${pool.email} from PoolDrive? Its files stay in ${pool.title}.", "Remove") {
@@ -1224,6 +1299,9 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val DETAILS = 0
+        private const val THUMBS = 1
+        private const val GRID = 2
         private var unlocked = false
         private var leftAt = 0L
         private var prompted = false
